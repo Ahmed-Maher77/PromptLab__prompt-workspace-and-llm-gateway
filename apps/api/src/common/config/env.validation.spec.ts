@@ -530,6 +530,66 @@ describe('validateEnvironment (secure by default)', () => {
         });
         expect(config.LITELLM_GATEWAY_URL).toBe('http://base-gateway.internal:4000');
       });
+
+      it('parses platform ops semantic cache, fallback gateway, anomaly and SLO settings', () => {
+        const defaults = validateEnvironment({
+          NODE_ENV: 'development',
+          DATABASE_URL: 'postgresql://localhost:5432/promptlab',
+        });
+        expect(defaults.SEMANTIC_CACHE_ENABLED).toBe(false);
+        expect(defaults.SEMANTIC_CACHE_THRESHOLD).toBe(0.92);
+        expect(defaults.SEMANTIC_CACHE_TTL_MS).toBe(300000);
+        expect(defaults.SEMANTIC_CACHE_MAX_ENTRIES).toBe(1000);
+        expect(defaults.LITELLM_FALLBACK_GATEWAY_URLS).toEqual([]);
+        expect(defaults.COST_ANOMALY_MULTIPLIER).toBe(3.0);
+        expect(defaults.COST_ANOMALY_MIN_SAMPLES).toBe(5);
+        expect(defaults.SLO_P50_LATENCY_MS).toBe(1500);
+        expect(defaults.SLO_P95_LATENCY_MS).toBe(4000);
+        expect(defaults.SLO_AVAILABILITY_TARGET).toBe(0.995);
+
+        const custom = validateEnvironment({
+          NODE_ENV: 'development',
+          DATABASE_URL: 'postgresql://localhost:5432/promptlab',
+          SEMANTIC_CACHE_ENABLED: 'true',
+          SEMANTIC_CACHE_THRESHOLD: '0.88',
+          SEMANTIC_CACHE_TTL_MS: '60000',
+          SEMANTIC_CACHE_MAX_ENTRIES: '250',
+          LITELLM_FALLBACK_GATEWAY_URLS: 'http://gw-b:4000, http://gw-c:4000',
+          COST_ANOMALY_MULTIPLIER: '4.5',
+          COST_ANOMALY_MIN_SAMPLES: '10',
+          SLO_P50_LATENCY_MS: '1000',
+          SLO_P95_LATENCY_MS: '2500',
+          SLO_AVAILABILITY_TARGET: '0.99',
+        });
+        expect(custom.SEMANTIC_CACHE_ENABLED).toBe(true);
+        expect(custom.SEMANTIC_CACHE_THRESHOLD).toBe(0.88);
+        expect(custom.SEMANTIC_CACHE_TTL_MS).toBe(60000);
+        expect(custom.SEMANTIC_CACHE_MAX_ENTRIES).toBe(250);
+        expect(custom.LITELLM_FALLBACK_GATEWAY_URLS).toEqual(['http://gw-b:4000', 'http://gw-c:4000']);
+        expect(custom.COST_ANOMALY_MULTIPLIER).toBe(4.5);
+        expect(custom.COST_ANOMALY_MIN_SAMPLES).toBe(10);
+        expect(custom.SLO_P50_LATENCY_MS).toBe(1000);
+        expect(custom.SLO_P95_LATENCY_MS).toBe(2500);
+        expect(custom.SLO_AVAILABILITY_TARGET).toBe(0.99);
+      });
+
+      it('rejects invalid semantic cache threshold or SLO values', () => {
+        expect(() =>
+          validateEnvironment({
+            NODE_ENV: 'development',
+            DATABASE_URL: 'postgresql://localhost:5432/promptlab',
+            SEMANTIC_CACHE_THRESHOLD: '1.5',
+          }),
+        ).toThrow(/Invalid SEMANTIC_CACHE_THRESHOLD/);
+
+        expect(() =>
+          validateEnvironment({
+            NODE_ENV: 'development',
+            DATABASE_URL: 'postgresql://localhost:5432/promptlab',
+            SLO_P95_LATENCY_MS: '0',
+          }),
+        ).toThrow(/Invalid SLO_P95_LATENCY_MS/);
+      });
     });
   });
 });

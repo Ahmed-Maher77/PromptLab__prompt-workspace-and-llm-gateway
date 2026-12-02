@@ -70,6 +70,16 @@ export interface ValidatedEnvironment {
   OTEL_EXPORTER_OTLP_ENDPOINT?: string;
   LANGFUSE_HOST?: string;
   LANGFUSE_BASEURL?: string;
+  SEMANTIC_CACHE_ENABLED: boolean;
+  SEMANTIC_CACHE_THRESHOLD: number;
+  SEMANTIC_CACHE_TTL_MS: number;
+  SEMANTIC_CACHE_MAX_ENTRIES: number;
+  LITELLM_FALLBACK_GATEWAY_URLS: string[];
+  COST_ANOMALY_MULTIPLIER: number;
+  COST_ANOMALY_MIN_SAMPLES: number;
+  SLO_P50_LATENCY_MS: number;
+  SLO_P95_LATENCY_MS: number;
+  SLO_AVAILABILITY_TARGET: number;
 }
 
 /**
@@ -279,6 +289,36 @@ export function validateEnvironment(
     modelCatalogFailureBackoffMs = parsedBackoff;
   }
 
+  const parsePositiveInt = (raw: string | undefined, name: string, fallback: number): number => {
+    if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+    const parsed = parseInt(String(raw), 10);
+    if (isNaN(parsed) || parsed <= 0) {
+      throw new Error(`[Startup Error] Invalid ${name}: "${raw}". Must be a positive integer.`);
+    }
+    return parsed;
+  };
+
+  const parsePositiveFloat = (
+    raw: string | undefined,
+    name: string,
+    fallback: number,
+    max?: number,
+  ): number => {
+    if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+    const parsed = parseFloat(String(raw));
+    if (isNaN(parsed) || parsed <= 0 || (max !== undefined && parsed > max)) {
+      throw new Error(
+        `[Startup Error] Invalid ${name}: "${raw}". Must be a positive number${max !== undefined ? ` <= ${max}` : ''}.`,
+      );
+    }
+    return parsed;
+  };
+
+  const fallbackGatewayUrls = (env.LITELLM_FALLBACK_GATEWAY_URLS || '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+
   return {
     APP_VERSION: packageVersion,
     DATABASE_URL: env.DATABASE_URL!,
@@ -324,5 +364,49 @@ export function validateEnvironment(
     OTEL_EXPORTER_OTLP_ENDPOINT: env.OTEL_EXPORTER_OTLP_ENDPOINT,
     LANGFUSE_HOST: env.LANGFUSE_HOST || env.LANGFUSE_BASEURL,
     LANGFUSE_BASEURL: env.LANGFUSE_BASEURL || env.LANGFUSE_HOST,
+    SEMANTIC_CACHE_ENABLED: env.SEMANTIC_CACHE_ENABLED === 'true',
+    SEMANTIC_CACHE_THRESHOLD: parsePositiveFloat(
+      env.SEMANTIC_CACHE_THRESHOLD,
+      'SEMANTIC_CACHE_THRESHOLD',
+      0.92,
+      1,
+    ),
+    SEMANTIC_CACHE_TTL_MS: parsePositiveInt(
+      env.SEMANTIC_CACHE_TTL_MS,
+      'SEMANTIC_CACHE_TTL_MS',
+      300000,
+    ),
+    SEMANTIC_CACHE_MAX_ENTRIES: parsePositiveInt(
+      env.SEMANTIC_CACHE_MAX_ENTRIES,
+      'SEMANTIC_CACHE_MAX_ENTRIES',
+      1000,
+    ),
+    LITELLM_FALLBACK_GATEWAY_URLS: fallbackGatewayUrls,
+    COST_ANOMALY_MULTIPLIER: parsePositiveFloat(
+      env.COST_ANOMALY_MULTIPLIER,
+      'COST_ANOMALY_MULTIPLIER',
+      3.0,
+    ),
+    COST_ANOMALY_MIN_SAMPLES: parsePositiveInt(
+      env.COST_ANOMALY_MIN_SAMPLES,
+      'COST_ANOMALY_MIN_SAMPLES',
+      5,
+    ),
+    SLO_P50_LATENCY_MS: parsePositiveInt(
+      env.SLO_P50_LATENCY_MS,
+      'SLO_P50_LATENCY_MS',
+      1500,
+    ),
+    SLO_P95_LATENCY_MS: parsePositiveInt(
+      env.SLO_P95_LATENCY_MS,
+      'SLO_P95_LATENCY_MS',
+      4000,
+    ),
+    SLO_AVAILABILITY_TARGET: parsePositiveFloat(
+      env.SLO_AVAILABILITY_TARGET,
+      'SLO_AVAILABILITY_TARGET',
+      0.995,
+      1,
+    ),
   };
 }

@@ -15,7 +15,13 @@ export type ApiUsageStatus =
 
 export type ApiTokenUsageSource = 'estimated' | 'provider-reported' | 'estimated-timeout';
 
-export type ApiUsageOperation = 'playground' | 'comparison' | 'conversation' | 'compaction' | 'gateway';
+export type ApiUsageOperation =
+  | 'playground'
+  | 'comparison'
+  | 'conversation'
+  | 'compaction'
+  | 'gateway'
+  | 'batch';
 
 const USAGE_STATUS_TO_API: Record<UsageStatus, ApiUsageStatus> = {
   reserved: 'reserved',
@@ -69,6 +75,7 @@ const OPERATION_TO_USAGE_OPERATION: Record<string, UsageOperation> = {
   'conversation.turn': 'conversation',
   'compaction.preview': 'compaction',
   'gateway.request': 'gateway',
+  'batch.item': 'batch',
 };
 
 /** Maps an execution pipeline operation name to the persisted usage operation. */
