@@ -6,6 +6,7 @@ import {
   Logger,
   UnauthorizedException,
   ConflictException,
+  Optional,
 } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { Reflector } from '@nestjs/core';
@@ -18,6 +19,7 @@ import {
   ValidatedEnvironment,
 } from '../config/env.validation';
 import { PrismaService } from '../../prisma/prisma.service';
+import { ApiKeysService } from '../../api-keys/api-keys.service';
 
 /**
  * Production-grade, secure-by-default authentication guard.
@@ -49,6 +51,7 @@ export class AuthGuard implements CanActivate {
     @Inject(AUTH_CONFIG) private readonly authConfig: ValidatedEnvironment,
     private readonly jwtService: JwtService,
     private readonly prisma: PrismaService,
+    @Optional() private readonly apiKeysService?: ApiKeysService,
   ) {
     this.initDevDigests();
   }
@@ -217,6 +220,15 @@ export class AuthGuard implements CanActivate {
           return apiKey.user;
         }
       }
+    }
+
+    // 2.5 Per-service DB-backed hashed API keys (plk_...)
+    if (this.apiKeysService && token.startsWith('plk_')) {
+      const serviceUser = await this.apiKeysService.validateKey(token);
+      if (serviceUser) {
+        return serviceUser;
+      }
+      return null;
     }
 
     // 3. Cryptographically verified JWTs via @nestjs/jwt with pinned HS256 algorithm and claims validation

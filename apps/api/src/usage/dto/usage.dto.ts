@@ -23,6 +23,11 @@ export class ReserveUsageDto {
   estimatedTokens!: number;
   conversationId?: string;
   operation?: UsageOperation;
+  tenantId?: string;
+  feature?: string;
+  serviceName?: string;
+  serviceKeyId?: string;
+  traceId?: string;
 }
 
 import { StoredLlmResponse } from '../usage.types';
@@ -50,6 +55,9 @@ export class ReconcileUsageDto {
   errorType?: ReconcileErrorType;
   cost?: number | null;
   costSource?: 'provider-reported' | 'catalog-estimate';
+  traceId?: string;
+  fallbackUsed?: boolean;
+  deploymentId?: string;
   responseBody?: StoredLlmResponse;
 }
 

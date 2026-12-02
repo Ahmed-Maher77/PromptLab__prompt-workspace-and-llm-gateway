@@ -402,4 +402,71 @@ describe('ProvidersService', () => {
       expect(service.getGatewayUrl()).toBe('http://127.0.0.1:4000');
     });
   });
+
+  describe('Same-model deployment fallback (ADR-020)', () => {
+    it('fails over to secondary same-model deployment on 503 and exposes fallback metadata', async () => {
+      mockAppConfig.LITELLM_GATEWAY_URL = 'http://primary-gw:4000';
+      (mockAppConfig as any).LITELLM_FALLBACK_GATEWAY_URLS = ['http://fallback-gw:4000'];
+
+      const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+      const fetchSpy = jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 503,
+          text: jest.fn().mockResolvedValueOnce('Service Unavailable'),
+        } as unknown as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          headers: { get: () => null },
+          json: jest.fn().mockResolvedValueOnce({
+            choices: [{ message: { content: 'Recovered from fallback' } }],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            model: 'gpt-4o-mini',
+          }),
+        } as unknown as Response);
+
+      const res = await service.executeChatCompletion({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hi' }],
+        requestId: 'req-fb-1',
+        traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.model).toBe('gpt-4o-mini'); // never switches model
+      expect(res.content).toBe('Recovered from fallback');
+      expect(res.fallback).toEqual({
+        used: true,
+        primaryDeployment: 'http://primary-gw:4000',
+        activeDeployment: 'http://fallback-gw:4000',
+        attempts: 2,
+        primaryErrorType: 'provider_error',
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(fetchSpy.mock.calls[1][0]).toBe('http://fallback-gw:4000/v1/chat/completions');
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Same-model failover'));
+    });
+
+    it('never fails over on non-retryable errors such as 400 invalid_request or 401 auth', async () => {
+      mockAppConfig.LITELLM_GATEWAY_URL = 'http://primary-gw:4000';
+      (mockAppConfig as any).LITELLM_FALLBACK_GATEWAY_URLS = ['http://fallback-gw:4000'];
+
+      const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        text: jest.fn().mockResolvedValueOnce(JSON.stringify({ error: { message: 'bad param' } })),
+      } as unknown as Response);
+
+      const res = await service.executeChatCompletion({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hi' }],
+      });
+
+      expect(res.success).toBe(false);
+      expect(res.errorType).toBe('invalid_request');
+      expect(res.fallback?.used).toBe(false);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+  });
 });

@@ -578,5 +578,43 @@ describe('Authentication & Authorization Security Invariants', () => {
 
       nowSpy.mockRestore();
     });
+
+    it('authenticates valid per-service hashed API keys (plk_...) and rejects revoked/expired ones', async () => {
+      const mockPrisma = {
+        user: { upsert: jest.fn().mockResolvedValue({ id: 'svc-worker' }) },
+      };
+      const mockApiKeysService = {
+        validateKey: jest
+          .fn()
+          .mockResolvedValueOnce({
+            id: 'svc-worker',
+            email: 'svc-worker@service.promptlab.local',
+            displayName: 'worker (Service)',
+            role: 'user',
+            tenantId: 'tenant-a',
+            serviceName: 'worker',
+            serviceKeyId: 'key-1',
+          })
+          .mockResolvedValueOnce(null),
+      };
+      const guard = new AuthGuard(
+        reflector,
+        validateEnvironment({ ...process.env }),
+        jwtService,
+        mockPrisma as any,
+        mockApiKeysService as any,
+      );
+
+      const okCtx = createMockContext({ 'x-api-key': 'plk_valid_service_key_123456' });
+      await expect(guard.canActivate(okCtx)).resolves.toBe(true);
+      expect((okCtx.switchToHttp().getRequest() as any).user).toMatchObject({
+        serviceName: 'worker',
+        tenantId: 'tenant-a',
+        serviceKeyId: 'key-1',
+      });
+
+      const revokedCtx = createMockContext({ 'x-api-key': 'plk_revoked_service_key_123456' });
+      await expect(guard.canActivate(revokedCtx)).rejects.toThrow(UnauthorizedException);
+    });
   });
 });

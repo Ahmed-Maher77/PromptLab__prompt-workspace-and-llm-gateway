@@ -27,6 +27,8 @@ import {
   QuotaPeriodStatus,
   UsageRecordItem,
   ReservationResult,
+  CostAttributionBreakdown,
+  EgressAuditItem,
 } from './usage.types';
 
 export const SWEEPER_CUTOFF_MARGIN_MS = 5_000;
@@ -293,11 +295,13 @@ export class UsageService {
     return await this.prisma.$transaction(async (tx) => {
       const insertedRows = await tx.$queryRaw<UsageRecord[]>`
         INSERT INTO "usage_records" (
-          "id", "requestId", "userId", "conversationId", "provider", "model",
+          "id", "requestId", "userId", "conversationId", "tenantId", "feature",
+          "serviceName", "serviceKeyId", "traceId", "provider", "model",
           "inputTokens", "outputTokens", "tokenUsageSource", "reservedTokens",
           "status", "operation", "createdAt"
         ) VALUES (
-          ${id}, ${dto.requestId}, ${uid}, ${dto.conversationId || null}, ${dto.provider}, ${dto.model},
+          ${id}, ${dto.requestId}, ${uid}, ${dto.conversationId || null}, ${dto.tenantId || null}, ${dto.feature || null},
+          ${dto.serviceName || null}, ${dto.serviceKeyId || null}, ${dto.traceId || null}, ${dto.provider}, ${dto.model},
           ${0}, ${0}, 'estimated', ${estimatedTokens},
           'reserved', ${dto.operation ?? null}::"UsageOperation", (NOW() AT TIME ZONE 'UTC')
         )
@@ -485,6 +489,10 @@ export class UsageService {
             outputTokens,
             tokenUsageSource: fromApiTokenUsageSource(source),
             estimatedCost: numberToDecimal(cost),
+            ...(dto.latencyMs !== undefined ? { latencyMs: Math.max(0, Math.round(dto.latencyMs)) } : {}),
+            ...(dto.traceId ? { traceId: dto.traceId } : {}),
+            ...(dto.fallbackUsed !== undefined ? { fallbackUsed: dto.fallbackUsed } : {}),
+            ...(dto.deploymentId ? { deploymentId: dto.deploymentId } : {}),
             status: 'reconciled',
             responseBody: dto.responseBody !== undefined ? (dto.responseBody as any) : undefined,
             reconciledAt: new Date(),
@@ -528,6 +536,10 @@ export class UsageService {
               outputTokens: 0,
               tokenUsageSource: 'estimated_timeout',
               estimatedCost: numberToDecimal(cost),
+              ...(dto.latencyMs !== undefined ? { latencyMs: Math.max(0, Math.round(dto.latencyMs)) } : {}),
+              ...(dto.traceId ? { traceId: dto.traceId } : {}),
+              ...(dto.fallbackUsed !== undefined ? { fallbackUsed: dto.fallbackUsed } : {}),
+              ...(dto.deploymentId ? { deploymentId: dto.deploymentId } : {}),
               status: 'timeout_ambiguous',
               responseBody: dto.responseBody !== undefined ? (dto.responseBody as any) : { error: dto.error, errorType: dto.errorType },
               reconciledAt: new Date(),
@@ -556,6 +568,10 @@ export class UsageService {
           where: { id: record.id },
           data: {
             status: 'failed',
+            ...(dto.latencyMs !== undefined ? { latencyMs: Math.max(0, Math.round(dto.latencyMs)) } : {}),
+            ...(dto.traceId ? { traceId: dto.traceId } : {}),
+            ...(dto.fallbackUsed !== undefined ? { fallbackUsed: dto.fallbackUsed } : {}),
+            ...(dto.deploymentId ? { deploymentId: dto.deploymentId } : {}),
             responseBody: dto.responseBody !== undefined ? (dto.responseBody as any) : { error: dto.error, errorType: dto.errorType },
             reconciledAt: new Date(),
           },
@@ -583,6 +599,10 @@ export class UsageService {
       requestId: r.requestId,
       userId: r.userId,
       conversationId: r.conversationId,
+      tenantId: (r as any).tenantId ?? null,
+      feature: (r as any).feature ?? null,
+      serviceName: (r as any).serviceName ?? null,
+      serviceKeyId: (r as any).serviceKeyId ?? null,
       provider: r.provider,
       model: r.model,
       inputTokens: r.inputTokens,
@@ -591,8 +611,152 @@ export class UsageService {
       tokenUsageSource: toApiTokenUsageSource(r.tokenUsageSource),
       reservedTokens: r.reservedTokens,
       estimatedCost: decimalToNumber(r.estimatedCost),
+      latencyMs: (r as any).latencyMs ?? null,
+      traceId: (r as any).traceId ?? null,
+      fallbackUsed: Boolean((r as any).fallbackUsed),
+      deploymentId: (r as any).deploymentId ?? null,
       status: toApiUsageStatus(r.status),
       operation: r.operation,
+      createdAt: r.createdAt,
+      reconciledAt: r.reconciledAt,
+    }));
+  }
+
+  /**
+   * Computes per-tenant, per-feature, and per-model cost & token attribution.
+   * Non-admin callers are scoped to their own userId.
+   */
+  async getCostAttribution(params: {
+    callerUserId: string;
+    callerRole: string;
+    tenantId?: string;
+    feature?: string;
+    from?: string;
+    to?: string;
+  }): Promise<CostAttributionBreakdown> {
+    const where: Record<string, any> = {
+      status: { in: ['reconciled', 'timeout_ambiguous'] },
+    };
+    if (params.callerRole !== 'admin') {
+      where.userId = params.callerUserId;
+    }
+    if (params.tenantId) where.tenantId = params.tenantId;
+    if (params.feature) where.feature = params.feature;
+    if (params.from || params.to) {
+      where.createdAt = {
+        ...(params.from ? { gte: new Date(params.from) } : {}),
+        ...(params.to ? { lte: new Date(params.to) } : {}),
+      };
+    }
+
+    const records = await this.prisma.usageRecord.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: 5000,
+    });
+
+    const roundUsd = (val: number) => Math.round(val * 1_000_000) / 1_000_000;
+    const tenantMap = new Map<string, { requests: number; totalTokens: number; estimatedCostUsd: number }>();
+    const featureMap = new Map<string, { requests: number; totalTokens: number; estimatedCostUsd: number }>();
+    const modelMap = new Map<string, { requests: number; totalTokens: number; estimatedCostUsd: number }>();
+
+    let totalInput = 0;
+    let totalOutput = 0;
+    let totalCost = 0;
+
+    for (const r of records) {
+      const tokens = (r.inputTokens || 0) + (r.outputTokens || 0);
+      const cost = decimalToNumber(r.estimatedCost) ?? 0;
+      totalInput += r.inputTokens || 0;
+      totalOutput += r.outputTokens || 0;
+      totalCost += cost;
+
+      const tenantKey = (r as any).tenantId || 'default';
+      const tAgg = tenantMap.get(tenantKey) ?? { requests: 0, totalTokens: 0, estimatedCostUsd: 0 };
+      tAgg.requests += 1;
+      tAgg.totalTokens += tokens;
+      tAgg.estimatedCostUsd = roundUsd(tAgg.estimatedCostUsd + cost);
+      tenantMap.set(tenantKey, tAgg);
+
+      const featureKey = (r as any).feature || r.operation || 'unspecified';
+      const fAgg = featureMap.get(featureKey) ?? { requests: 0, totalTokens: 0, estimatedCostUsd: 0 };
+      fAgg.requests += 1;
+      fAgg.totalTokens += tokens;
+      fAgg.estimatedCostUsd = roundUsd(fAgg.estimatedCostUsd + cost);
+      featureMap.set(featureKey, fAgg);
+
+      const mAgg = modelMap.get(r.model) ?? { requests: 0, totalTokens: 0, estimatedCostUsd: 0 };
+      mAgg.requests += 1;
+      mAgg.totalTokens += tokens;
+      mAgg.estimatedCostUsd = roundUsd(mAgg.estimatedCostUsd + cost);
+      modelMap.set(r.model, mAgg);
+    }
+
+    return {
+      scope: {
+        ...(params.tenantId ? { tenantId: params.tenantId } : {}),
+        ...(params.feature ? { feature: params.feature } : {}),
+        ...(params.from ? { from: params.from } : {}),
+        ...(params.to ? { to: params.to } : {}),
+      },
+      totals: {
+        requests: records.length,
+        inputTokens: totalInput,
+        outputTokens: totalOutput,
+        totalTokens: totalInput + totalOutput,
+        estimatedCostUsd: roundUsd(totalCost),
+      },
+      byTenant: Array.from(tenantMap.entries())
+        .map(([tenantId, stats]) => ({ tenantId, ...stats }))
+        .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd),
+      byFeature: Array.from(featureMap.entries())
+        .map(([feature, stats]) => ({ feature, ...stats }))
+        .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd),
+      byModel: Array.from(modelMap.entries())
+        .map(([model, stats]) => ({ model, ...stats }))
+        .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd),
+    };
+  }
+
+  /**
+   * Returns egress audit trail records (service, model, tokens, latency, requestId, traceId, fallback).
+   */
+  async getEgressAudit(filters?: {
+    serviceName?: string;
+    model?: string;
+    tenantId?: string;
+    limit?: number;
+  }): Promise<EgressAuditItem[]> {
+    const where: Record<string, any> = {};
+    if (filters?.serviceName) where.serviceName = filters.serviceName;
+    if (filters?.model) where.model = filters.model;
+    if (filters?.tenantId) where.tenantId = filters.tenantId;
+
+    const rows = await this.prisma.usageRecord.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: Math.min(200, Math.max(1, filters?.limit || 50)),
+    });
+
+    return rows.map((r) => ({
+      id: r.id,
+      requestId: r.requestId,
+      traceId: (r as any).traceId ?? null,
+      userId: r.userId,
+      tenantId: (r as any).tenantId ?? null,
+      serviceName: (r as any).serviceName ?? null,
+      serviceKeyId: (r as any).serviceKeyId ?? null,
+      feature: (r as any).feature ?? null,
+      provider: r.provider,
+      model: r.model,
+      inputTokens: r.inputTokens,
+      outputTokens: r.outputTokens,
+      totalTokens: r.inputTokens + r.outputTokens,
+      estimatedCost: decimalToNumber(r.estimatedCost),
+      latencyMs: (r as any).latencyMs ?? null,
+      status: toApiUsageStatus(r.status),
+      fallbackUsed: Boolean((r as any).fallbackUsed),
+      deploymentId: (r as any).deploymentId ?? null,
       createdAt: r.createdAt,
       reconciledAt: r.reconciledAt,
     }));

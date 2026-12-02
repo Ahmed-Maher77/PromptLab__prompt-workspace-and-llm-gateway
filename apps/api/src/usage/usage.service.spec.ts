@@ -1050,4 +1050,90 @@ describe('UsageService', () => {
       expect(second.operation).toBeNull();
     });
   });
+
+  describe('getCostAttribution & getEgressAudit', () => {
+    it('aggregates per-tenant, per-feature, and per-model cost attribution', async () => {
+      mockPrisma.usageRecord.findMany.mockResolvedValueOnce([
+        {
+          id: 'u-1',
+          requestId: 'req-1',
+          userId: 'user-1',
+          tenantId: 'acme',
+          feature: 'prompt_studio',
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          inputTokens: 100,
+          outputTokens: 50,
+          estimatedCost: new Prisma.Decimal('0.001'),
+          operation: 'playground',
+        },
+        {
+          id: 'u-2',
+          requestId: 'req-2',
+          userId: 'user-2',
+          tenantId: 'globex',
+          feature: 'conversations',
+          provider: 'anthropic',
+          model: 'claude-3-5-sonnet',
+          inputTokens: 200,
+          outputTokens: 100,
+          estimatedCost: new Prisma.Decimal('0.005'),
+          operation: 'conversation',
+        },
+      ]);
+
+      const report = await service.getCostAttribution({
+        callerUserId: 'admin-1',
+        callerRole: 'admin',
+      });
+
+      expect(report.totals).toEqual({
+        requests: 2,
+        inputTokens: 300,
+        outputTokens: 150,
+        totalTokens: 450,
+        estimatedCostUsd: 0.006,
+      });
+      expect(report.byTenant[0]).toMatchObject({ tenantId: 'globex', estimatedCostUsd: 0.005 });
+      expect(report.byFeature[0]).toMatchObject({ feature: 'conversations', totalTokens: 300 });
+    });
+
+    it('returns egress audit entries with service, model, tokens, latency, requestId and fallback flag', async () => {
+      mockPrisma.usageRecord.findMany.mockResolvedValueOnce([
+        {
+          id: 'u-egress-1',
+          requestId: 'req-eg-1',
+          traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+          userId: 'svc-billing',
+          tenantId: 'acme',
+          serviceName: 'billing-worker',
+          serviceKeyId: 'key-1',
+          feature: 'batch_processing',
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          inputTokens: 40,
+          outputTokens: 20,
+          estimatedCost: new Prisma.Decimal('0.0002'),
+          latencyMs: 145,
+          status: 'reconciled',
+          fallbackUsed: true,
+          deploymentId: 'http://fallback-gw:4000',
+          createdAt: new Date('2026-12-02T00:00:00Z'),
+          reconciledAt: new Date('2026-12-02T00:00:01Z'),
+        },
+      ]);
+
+      const audit = await service.getEgressAudit({ serviceName: 'billing-worker' });
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        serviceName: 'billing-worker',
+        model: 'gpt-4o-mini',
+        totalTokens: 60,
+        latencyMs: 145,
+        requestId: 'req-eg-1',
+        fallbackUsed: true,
+        deploymentId: 'http://fallback-gw:4000',
+      });
+    });
+  });
 });

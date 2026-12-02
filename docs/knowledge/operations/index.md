@@ -21,3 +21,4 @@ This directory contains runbooks and operational procedures for developing, test
 | **Troubleshooting** | Diagnosing port collisions, LiteLLM proxy readiness, database sync, and CORS errors | [troubleshooting.md](./troubleshooting.md) |
 | **Verification Suite** | Exact commands for running API/web tests, TypeScript typechecking, linting, and building | [verification-suite.md](./verification-suite.md) |
 | **Tracing On-Call Runbook** | Diagnosing trace correlation, stage latency spikes, cost anomaly alerts, and OTLP/Langfuse export | [tracing-runbook.md](./tracing-runbook.md) |
+| **Gateway On-Call Runbook** | Gateway readiness, SLO alerts, same-model fallovers, 429 rate limits, service API keys, and egress auditing | [gateway-runbook.md](./gateway-runbook.md) |

@@ -4,6 +4,10 @@ import { APP_CONFIG, ValidatedEnvironment } from '../common/config/env.validatio
 import { estimateTokens as estimateTokensUtil } from '../common/utils/token-estimator';
 import { ModelCatalogService } from './model-catalog.service';
 import { TokenCounterService } from '../tokens/token-counter.service';
+import {
+  normalizeProviderRequest,
+  normalizeProviderResponse,
+} from './provider-normalizer';
 
 export interface ModelMetadata {
   id: string;
@@ -39,6 +43,15 @@ export interface CompletionResult {
   errorMessage?: string;
   configurationHint?: string;
   upstreamStatus?: number;
+  cachedTokens?: number;
+  normalizationsApplied?: string[];
+  fallback?: {
+    used: boolean;
+    primaryDeployment: string;
+    activeDeployment: string;
+    attempts: number;
+    primaryErrorType?: string;
+  };
 }
 
 @Injectable()
@@ -112,10 +125,12 @@ export class ProvidersService {
 
   /**
    * Executes a chat completion via the LiteLLM Proxy OpenAI-compatible endpoint.
-   * Captures latency, token counts, and distinguishes provider errors clearly.
+   * Normalizes requests/responses across providers and performs explicit same-model
+   * primary-to-fallback deployment failover on retryable errors (ADR-020).
    */
   async executeChatCompletion(params: {
     model: string;
+    provider?: string;
     messages: Array<{ role: string; content: string }>;
     temperature?: number;
     maxTokens?: number;
@@ -125,35 +140,151 @@ export class ProvidersService {
     traceId?: string;
     spanId?: string;
     requestId?: string;
+    fallbackDeployments?: string[];
+  }): Promise<CompletionResult> {
+    const primaryUrl = this.getGatewayUrl().replace(/\/$/, '');
+    const configuredFallbacks = this.appConfig.LITELLM_FALLBACK_GATEWAY_URLS ?? [];
+    const extraFallbacks = params.fallbackDeployments ?? [];
+    const deployments = Array.from(
+      new Set(
+        [primaryUrl, ...extraFallbacks, ...configuredFallbacks]
+          .map((u) => u.trim().replace(/\/$/, ''))
+          .filter(Boolean),
+      ),
+    );
+
+    const modelEntry = this.modelCatalog?.getModel
+      ? await this.modelCatalog.getModel(params.model)
+      : undefined;
+    const providerFamily = params.provider || modelEntry?.provider;
+    const normalizedReq = normalizeProviderRequest({
+      model: params.model,
+      provider: providerFamily,
+      messages: params.messages,
+      temperature: params.temperature,
+      maxTokens: params.maxTokens,
+      responseFormat: params.responseFormat,
+    });
+
+    const timeoutMs = params.timeoutMs ?? this.appConfig.LLM_REQUEST_TIMEOUT_MS;
+    const startedAt = Date.now();
+    let lastResult: CompletionResult | undefined;
+    let primaryErrorType: string | undefined;
+
+    for (let i = 0; i < deployments.length; i++) {
+      const deploymentUrl = deployments[i];
+      const elapsedMs = Date.now() - startedAt;
+      const remainingBudgetMs = timeoutMs - elapsedMs;
+      if (remainingBudgetMs <= 50) {
+        break;
+      }
+
+      const attemptResult = await this.executeSingleDeployment({
+        deploymentUrl,
+        requestBody: normalizedReq.body,
+        originalParams: params,
+        providerName: modelEntry?.provider,
+        timeoutMs: remainingBudgetMs,
+        normalizationsApplied: normalizedReq.normalizationsApplied,
+      });
+
+      const isFallbackAttempt = i > 0;
+      if (attemptResult.success) {
+        return {
+          ...attemptResult,
+          latencyMs: Date.now() - startedAt,
+          fallback: {
+            used: isFallbackAttempt,
+            primaryDeployment: primaryUrl,
+            activeDeployment: deploymentUrl,
+            attempts: i + 1,
+            ...(primaryErrorType ? { primaryErrorType } : {}),
+          },
+        };
+      }
+
+      lastResult = attemptResult;
+      if (i === 0) {
+        primaryErrorType = attemptResult.errorType;
+      }
+
+      const retryableForSameModelFallback =
+        attemptResult.errorType === 'gateway_unreachable' ||
+        attemptResult.errorType === 'provider_error' ||
+        attemptResult.errorType === 'provider_rate_limited';
+
+      if (!retryableForSameModelFallback || i === deployments.length - 1) {
+        return {
+          ...attemptResult,
+          latencyMs: Date.now() - startedAt,
+          fallback: {
+            used: isFallbackAttempt,
+            primaryDeployment: primaryUrl,
+            activeDeployment: deploymentUrl,
+            attempts: i + 1,
+            ...(primaryErrorType ? { primaryErrorType } : {}),
+          },
+        };
+      }
+
+      const nextDeployment = deployments[i + 1];
+      this.logger.warn(
+        `Same-model failover for model="${params.model}" primary="${deploymentUrl}" -> fallback="${nextDeployment}" ` +
+          `reason="${attemptResult.errorType}" requestId="${params.requestId || 'n/a'}" traceId="${params.traceId || 'n/a'}"`,
+      );
+    }
+
+    return (
+      lastResult ?? {
+        success: false,
+        model: params.model,
+        latencyMs: Date.now() - startedAt,
+        errorType: 'timeout',
+        errorMessage: `Request timed out after ${timeoutMs}ms before fallback deployment could execute.`,
+        fallback: {
+          used: deployments.length > 1,
+          primaryDeployment: primaryUrl,
+          activeDeployment: primaryUrl,
+          attempts: 1,
+          ...(primaryErrorType ? { primaryErrorType } : {}),
+        },
+      }
+    );
+  }
+
+  private async executeSingleDeployment(args: {
+    deploymentUrl: string;
+    requestBody: Record<string, unknown>;
+    originalParams: {
+      model: string;
+      messages: Array<{ role: string; content: string }>;
+      traceId?: string;
+      spanId?: string;
+      requestId?: string;
+    };
+    providerName?: string;
+    timeoutMs: number;
+    normalizationsApplied: string[];
   }): Promise<CompletionResult> {
     const startTime = Date.now();
-    const gatewayUrl = this.getGatewayUrl();
+    const { deploymentUrl, requestBody, originalParams, timeoutMs } = args;
     const masterKey = this.getMasterKey();
-    const timeoutMs = params.timeoutMs ?? this.appConfig.LLM_REQUEST_TIMEOUT_MS;
-
-    const requestBody = {
-      model: params.model,
-      messages: params.messages,
-      temperature: params.temperature ?? 0.7,
-      max_tokens: params.maxTokens ?? 1024,
-      ...(params.responseFormat ? { response_format: params.responseFormat } : {}),
-    };
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${masterKey}`,
     };
 
-    if (params.traceId && params.spanId) {
-      headers['traceparent'] = `00-${params.traceId}-${params.spanId}-01`;
-      headers['x-litellm-trace-id'] = params.traceId;
+    if (originalParams.traceId && originalParams.spanId) {
+      headers['traceparent'] = `00-${originalParams.traceId}-${originalParams.spanId}-01`;
+      headers['x-litellm-trace-id'] = originalParams.traceId;
     }
-    if (params.requestId) {
-      headers['x-request-id'] = params.requestId;
+    if (originalParams.requestId) {
+      headers['x-request-id'] = originalParams.requestId;
     }
 
     try {
-      const response = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+      const response = await fetch(`${deploymentUrl}/v1/chat/completions`, {
         method: 'POST',
         headers,
         body: JSON.stringify(requestBody),
@@ -164,24 +295,25 @@ export class ProvidersService {
 
       if (!response.ok) {
         const errorText = await response.text();
-        const modelEntry = await this.modelCatalog.getModel(params.model);
-        return this.parseGatewayError(response.status, errorText, params.model, latencyMs, modelEntry.provider);
+        return this.parseGatewayError(
+          response.status,
+          errorText,
+          originalParams.model,
+          latencyMs,
+          args.providerName,
+        );
       }
 
-      const data = (await response.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-        model?: string;
-      };
-
-      const content = data.choices?.[0]?.message?.content || '';
+      const data = (await response.json()) as Record<string, unknown>;
+      const normalizedRes = normalizeProviderResponse(data);
+      const content = normalizedRes.content;
       const promptTokens =
-        data.usage?.prompt_tokens ??
-        this.tokenCounter.countMessages(params.messages, params.model).tokens;
+        normalizedRes.usage.promptTokens ??
+        this.tokenCounter.countMessages(originalParams.messages, originalParams.model).tokens;
       const completionTokens =
-        data.usage?.completion_tokens ??
-        this.tokenCounter.countText(content, params.model).tokens;
-      const totalTokens = data.usage?.total_tokens ?? (promptTokens + completionTokens);
+        normalizedRes.usage.completionTokens ??
+        this.tokenCounter.countText(content, originalParams.model).tokens;
+      const totalTokens = normalizedRes.usage.totalTokens ?? (promptTokens + completionTokens);
 
       const costHeader = response.headers.get('x-litellm-response-cost');
       let cost: number | null = null;
@@ -196,23 +328,33 @@ export class ProvidersService {
       }
 
       if (cost === null) {
-        const calculated = await this.modelCatalog.calculateCost(params.model, promptTokens, completionTokens);
+        const calculated = await this.modelCatalog.calculateCost(
+          originalParams.model,
+          promptTokens,
+          completionTokens,
+        );
         cost = calculated.cost;
         costSource = 'catalog-estimate';
       }
 
       return {
         success: true,
-        model: data.model || params.model,
+        model: normalizedRes.model || originalParams.model,
         content,
         latencyMs,
         cost,
         costSource,
+        ...(normalizedRes.usage.cachedTokens !== undefined
+          ? { cachedTokens: normalizedRes.usage.cachedTokens }
+          : {}),
+        ...(args.normalizationsApplied.length > 0
+          ? { normalizationsApplied: args.normalizationsApplied }
+          : {}),
         usage: {
           promptTokens,
           completionTokens,
           totalTokens,
-          source: data.usage?.total_tokens !== undefined ? 'provider-reported' : 'estimated',
+          source: normalizedRes.usage.totalTokens !== undefined ? 'provider-reported' : 'estimated',
         },
       };
     } catch (err: unknown) {
@@ -223,7 +365,7 @@ export class ProvidersService {
       if (isTimeout) {
         return {
           success: false,
-          model: params.model,
+          model: originalParams.model,
           latencyMs,
           errorType: 'timeout',
           errorMessage: `Request timed out after ${timeoutMs}ms while awaiting response from gateway.`,
@@ -232,10 +374,10 @@ export class ProvidersService {
 
       return {
         success: false,
-        model: params.model,
+        model: originalParams.model,
         latencyMs,
         errorType: 'gateway_unreachable',
-        errorMessage: `Unable to reach LiteLLM Gateway at ${gatewayUrl}: ${msg}`,
+        errorMessage: `Unable to reach LiteLLM Gateway at ${deploymentUrl}: ${msg}`,
         configurationHint: 'Verify that the LiteLLM gateway service is started (`npm run start:gateway` or Docker).',
       };
     }
