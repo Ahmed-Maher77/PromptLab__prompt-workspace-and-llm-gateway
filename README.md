@@ -2,7 +2,7 @@
 
 **A prompt engineering workspace and LLM gateway.** PromptLab lets a team write versioned prompt templates, compare models side by side, run long conversations within a context budget, and keep token spend under control. Every model call goes through a single, audited path.
 
-[![CI](https://github.com/Ahmed-Maher77/PromptLab__prompt-workspace-and-llm-gateway/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
+[![CI](https://github.com/Ahmed-Maher77/PromptLab__prompt-workspace-and-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Ahmed-Maher77/PromptLab__prompt-workspace-and-llm-gateway/actions/workflows/ci.yml)
 ![Node.js 22](https://img.shields.io/badge/Node.js-22-339933?logo=node.js&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.9%20%7C%206.0-3178C6?logo=typescript&logoColor=white)
 ![NestJS 11](https://img.shields.io/badge/NestJS-11-E0234E?logo=nestjs&logoColor=white)
@@ -43,7 +43,7 @@
 | **Prompt Studio** | Templates built on prompting techniques (zero-shot, few-shot, role/task/format, structured output). `{{variable}}` placeholders are detected automatically and the resolved prompt is previewed live. Versions are immutable (`v1`, `v2`, …), and runs support SSE streaming, prefix-stable prompt assembly, semantic caching, and complexity-based routing. |
 | **Model comparison** | Dispatches independent slot calls in parallel with `Promise.all` / `Promise.allSettled` for the same input against two prompt/model slots. Shows latency, token usage and cost for each slot, and records a 1–5 rating, notes and per-criterion scores. |
 | **Conversations** | Multi-turn chat with a visible context budget, optional SSE streaming (`stream`), and token-saving prompt compression before injection. Requests exceeding budget are rejected with `409 CONTEXT_BUDGET_EXCEEDED` *before* any tokens are spent. |
-| **Context compaction** | Summarises older turns into a checkpoint that you can preview before applying (`POST /conversations/:id/compress/preview` for deduplication/compression preview). The model must return validated JSON, and the transcript is kept separate from its instructions. The checkpoint replaces those turns in future prompts, and original messages are kept. |
+| **Context compaction** | Summarises older turns into a checkpoint that you can preview before applying (`POST /conversations/:id/compact/preview`, then `/compact/apply`). The model must return validated JSON, and the transcript is kept separate from its instructions. The checkpoint replaces those turns in future prompts, and original messages are kept. |
 | **Quota governance** | Each user has a monthly token allowance and token-bucket rate limits (`429 + Retry-After`). Tokens are reserved before a call and reconciled after it, with per-tenant, per-feature, and per-service egress audit records persisted to the usage ledger (`GET /usage/attribution`, `GET /usage/egress-audit`). |
 | **Idempotent execution** | Clients send an `Idempotency-Key` header. A retried request replays the stored result instead of calling the model, and therefore paying, a second time. |
 | **Model catalog** | Context limits and pricing are read from the gateway's `/model/info` and cached. Token counts come from a local, model-aware tokenizer (`js-tiktoken`). |
@@ -430,8 +430,9 @@ The schema is managed with versioned Prisma migrations in [`apps/api/prisma/migr
 │   ├── api/                    NestJS API
 │   │   ├── prisma/             schema.prisma + versioned migrations
 │   │   └── src/
+│   │       ├── api-keys/       per-service API keys (issue, rotate, revoke, scopes)
 │   │       ├── common/         config, guards, filters, decorators, middleware
-│   │       ├── llm/            LlmExecutionService (single path for model calls)
+│   │       ├── llm/            LlmExecutionService (single path for model calls), cache, routing, batches
 │   │       ├── prompts/        templates and immutable versions
 │   │       ├── experiments/    side-by-side comparison and evaluations
 │   │       ├── conversations/  turns, context assembly, compaction, checkpoints
@@ -553,6 +554,8 @@ Every route except the health probes requires authentication. There are two ways
 
 The web app's sign-in page accepts either one. The SPA attaches the credential only to requests sent to its own API.
 
+Services can also use per-service `plk_` API keys issued through `/api-keys` (admin only). These keys are hashed at rest, can be rotated, revoked and set to expire, and carry `scopes` (`llm:execute`, `usage:read`, `admin:*`) that the auth guard checks against each route. A key issued without explicit scopes gets `llm:execute` only.
+
 Roles come from the key entry or the JWT claims. Routes marked **admin** in the table below require the `admin` role.
 
 ---
@@ -572,6 +575,7 @@ All routes are prefixed with `/api`. Errors use **RFC 9457** `application/proble
 | `POST` | `/prompts/:id/versions` | Append an immutable version. | user |
 | `POST` | `/prompts/preview` | Resolve a template with variables, without calling a model. | user |
 | `POST` | `/prompts/run` | Run a prompt in the playground. | user · idempotent |
+| `POST` | `/prompts/run/stream` | Stream a Prompt Studio execution over SSE. | user |
 | `GET` | `/experiments` | List comparisons (`limit`, `offset`). | user |
 | `GET` | `/experiments/:id` | Comparison with both runs and evaluations. | user |
 | `POST` | `/experiments/run` | Run two slots side by side. | user · idempotent |
@@ -585,14 +589,28 @@ All routes are prefixed with `/api`. Errors use **RFC 9457** `application/proble
 | `POST` | `/conversations/:id/compact/preview` | Generate a compaction summary for review. | user · idempotent |
 | `POST` | `/conversations/:id/compact/apply` | Apply a reviewed summary as the active checkpoint. | user |
 | `POST` | `/conversations/:id/resume` | Switch the active checkpoint. | user |
+| `POST` | `/conversations/:id/messages/stream` | Stream an assistant conversation turn over SSE. Validation and budget failures (`404`, `409 CONTEXT_BUDGET_EXCEEDED`) are returned as normal 4xx responses before the stream starts; later failures arrive as an `error` event followed by `end`. | user |
+| `POST` | `/conversations/:id/compress/preview` | Preview extractive prompt compression savings before injection. | user |
 | `GET` | `/usage/status` | Current period: limit, reserved, used, remaining. | user |
 | `GET` | `/usage/ledger` | Recent usage records. | user |
 | `GET` | `/usage/policy` | Effective quota policy. | user |
 | `PUT` | `/usage/policy` | Update your own quota policy. | admin |
 | `PUT` | `/usage/policy/:userId` | Update another user's quota policy. | admin |
 | `POST` | `/usage/reset` | Reset the current period (only when demo endpoints are enabled). | admin |
+| `GET` | `/usage/attribution` | Per-tenant and per-feature token/cost breakdown (own data for non-admins). `from` / `to` must be valid dates (otherwise `400`); `truncated: true` is returned when more than `recordLimit` (5000) records matched. | user / admin |
+| `GET` | `/usage/egress-audit` | Egress audit ledger across services, models, tokens, latency, and traces. | admin |
+| `POST` | `/llm/route` | Classify prompt complexity and pick a catalog model. | user |
+| `GET` | `/llm/cache/stats` | Semantic cache hit/miss and entry statistics. | admin |
+| `POST` | `/llm/fanout` | Execute up to 20 independent completion prompts concurrently via `Promise.allSettled`; each entry is a result or a per-call failure. | user |
+| `POST` | `/llm/batches` | Queue an asynchronous batch of completion items. | user |
+| `GET` | `/llm/batches/:id` | Check status and results for an async batch job. | user |
+| `POST` | `/llm/batches/:id/cancel` | Cancel a queued/running async batch job. | user |
 | `GET` | `/providers/models` | Models available through the gateway. | user |
 | `POST` | `/tokens/estimate` | Model-aware token estimate for a text or message list. | user |
+| `POST` | `/api-keys` | Issue a per-service `plk_` API key (SHA-256 hashed at rest). | admin |
+| `GET` | `/api-keys` | List issued service API keys (metadata only). | admin |
+| `POST` | `/api-keys/:id/rotate` | Rotate an active service API key. | admin |
+| `POST` | `/api-keys/:id/revoke` | Revoke a service API key immediately. | admin |
 | `GET` | `/settings` | Read-only runtime configuration (no secrets). | admin |
 | `GET` | `/observability/status` | Exporter and redaction status. | user |
 | `GET` | `/observability/traces` | Recent trace records; filter by `traceId` to list all records of one request. | admin |
@@ -603,21 +621,6 @@ All routes are prefixed with `/api`. Errors use **RFC 9457** `application/proble
 | `POST` | `/observability/traces/:id/evaluate` | Store an explicit score, or score the record with an LLM judge. A failing or unparseable judge returns `502` / `422` and nothing is stored (no fabricated score). | admin |
 | `GET` | `/observability/traces/:id/evaluations` | Stored evaluation scores for one trace record. | admin |
 | `POST` | `/observability/clear` | Clear the in-memory trace buffer. | admin |
-| `POST` | `/api-keys` | Issue a per-service `plk_` API key (SHA-256 hashed at rest). | admin |
-| `GET` | `/api-keys` | List issued service API keys (metadata only). | admin |
-| `POST` | `/api-keys/:id/rotate` | Rotate an active service API key. | admin |
-| `POST` | `/api-keys/:id/revoke` | Revoke a service API key immediately. | admin |
-| `GET` | `/usage/attribution` | Per-tenant and per-feature token/cost breakdown (own data for non-admins). `from` / `to` must be valid dates (otherwise `400`); `truncated: true` is returned when more than `recordLimit` (5000) records matched. | user / admin |
-| `GET` | `/usage/egress-audit` | Egress audit ledger across services, models, tokens, latency, and traces. | admin |
-| `POST` | `/llm/route` | Classify prompt complexity and pick a catalog model. | user |
-| `GET` | `/llm/cache/stats` | Semantic cache hit/miss and entry statistics. | admin |
-| `POST` | `/llm/fanout` | Execute up to 20 independent completion prompts concurrently via `Promise.allSettled`; each entry is a result or a per-call failure. | user |
-| `POST` | `/llm/batches` | Queue an asynchronous batch of completion items. | user |
-| `GET` | `/llm/batches/:id` | Check status and results for an async batch job. | user |
-| `POST` | `/llm/batches/:id/cancel` | Cancel a queued/running async batch job. | user |
-| `POST` | `/conversations/:id/messages/stream` | Stream an assistant conversation turn over SSE. Validation and budget failures (`404`, `409 CONTEXT_BUDGET_EXCEEDED`) are returned as normal 4xx responses before the stream starts; later failures arrive as an `error` event followed by `end`. | user |
-| `POST` | `/conversations/:id/compress/preview` | Preview extractive prompt compression savings before injection. | user |
-| `POST` | `/prompts/run/stream` | Stream a Prompt Studio execution over SSE. | user |
 
 ---
 
