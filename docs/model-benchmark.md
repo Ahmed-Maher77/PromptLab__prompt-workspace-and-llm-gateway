@@ -87,7 +87,13 @@ npm run test:benchmark
 
 ## Results
 
-Latest run: see [`docs/benchmark/results/`](benchmark/results/). The newest report holds the results table, the routing matrix and the monthly cost model.
+**Live results:** pending. Real runs need provider API keys and are written to [`docs/benchmark/results/`](benchmark/results/) with a timestamp name.
+
+**Sample report (simulated):** [`SAMPLE-simulated.md`](benchmark/results/SAMPLE-simulated.md) shows the full output format using three invented models (`sim-small`, `sim-medium`, `sim-large`) served by a local fake gateway. **No real provider is called and none of its numbers describe a real model.** It exists to show how the routing rule and the cost model behave: in the sample, routing reaches a 100% pass rate at about 6% of the cost of sending everything to the largest model. Regenerate it with:
+
+```bash
+npm run benchmark:sample
+```
 
 ## Limitations
 
