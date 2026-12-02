@@ -40,14 +40,16 @@
 
 | Area | What it does |
 | :--- | :--- |
-| **Prompt Studio** | Templates built on prompting techniques (zero-shot, few-shot, role/task/format, structured output). `{{variable}}` placeholders are detected automatically and the resolved prompt is previewed live. Versions are immutable (`v1`, `v2`, …), so every run can be traced back to the exact template it used. |
-| **Model comparison** | Runs the same input against two prompt/model slots at once. Shows latency, token usage and cost for each slot, and records a 1–5 rating, notes and per-criterion scores. |
-| **Conversations** | Multi-turn chat with a visible context budget. The prompt sent to the model is assembled with a sliding window, and a request is rejected with `409 CONTEXT_BUDGET_EXCEEDED` *before* any tokens are spent. |
-| **Context compaction** | Summarises older turns into a checkpoint that you can preview before applying. The model must return validated JSON, and the transcript is kept separate from its instructions. The checkpoint replaces those turns in future prompts, and the original messages are kept. You can resume from any earlier checkpoint. |
-| **Quota governance** | Each user has a monthly token allowance and request rate limits. Tokens are reserved before a call and reconciled after it, so concurrent requests cannot overspend. Every call is recorded in a usage ledger. |
+| **Prompt Studio** | Templates built on prompting techniques (zero-shot, few-shot, role/task/format, structured output). `{{variable}}` placeholders are detected automatically and the resolved prompt is previewed live. Versions are immutable (`v1`, `v2`, …), and runs support SSE streaming, prefix-stable prompt assembly, semantic caching, and complexity-based routing. |
+| **Model comparison** | Dispatches independent slot calls in parallel with `Promise.all` / `Promise.allSettled` for the same input against two prompt/model slots. Shows latency, token usage and cost for each slot, and records a 1–5 rating, notes and per-criterion scores. |
+| **Conversations** | Multi-turn chat with a visible context budget, optional SSE streaming (`stream`), and token-saving prompt compression before injection. Requests exceeding budget are rejected with `409 CONTEXT_BUDGET_EXCEEDED` *before* any tokens are spent. |
+| **Context compaction** | Summarises older turns into a checkpoint that you can preview before applying (`POST /conversations/:id/compress/preview` for deduplication/compression preview). The model must return validated JSON, and the transcript is kept separate from its instructions. The checkpoint replaces those turns in future prompts, and original messages are kept. |
+| **Quota governance** | Each user has a monthly token allowance and token-bucket rate limits (`429 + Retry-After`). Tokens are reserved before a call and reconciled after it, with per-tenant, per-feature, and per-service egress audit records persisted to the usage ledger (`GET /usage/attribution`, `GET /usage/egress-audit`). |
 | **Idempotent execution** | Clients send an `Idempotency-Key` header. A retried request replays the stored result instead of calling the model, and therefore paying, a second time. |
 | **Model catalog** | Context limits and pricing are read from the gateway's `/model/info` and cached. Token counts come from a local, model-aware tokenizer (`js-tiktoken`). |
-| **Observability** | W3C `traceparent` propagation, span trees per request, an in-memory trace viewer, and optional export to OpenTelemetry (OTLP/HTTP) and Langfuse. Secrets are redacted before anything is exported or logged. |
+| **Cost & latency optimizations** | Pluggable semantic cache (`cosine` similarity threshold over deterministic local or gateway embeddings), query-complexity model routing (`POST /llm/route`), async batch execution (`POST /llm/batches`), concurrent fan-out (`POST /llm/fanout`), and prefix-stable message ordering (`assemblePrefixStableMessages`). |
+| **Gateway resilience & security** | Cross-provider request normalization (`OpenAI`, `Anthropic`, `Gemini`), same-model multi-deployment fallback on retryable upstream errors ([ADR-020](docs/knowledge/decisions/adr-020-same-model-deployment-fallback.md)), and per-service `plk_` API keys hashed at rest with issuance, rotation, revocation, and expiry (`/api-keys`). |
+| **Observability** | End-to-end `X-Trace-Id` / W3C `traceparent` propagation (`AsyncLocalStorage`), pipeline-stage spans (`retrieval.*`, `compaction.*`, `tool.call`, `quota.reserve`, `llm.gateway`), p50/p95 stage latencies, per-feature token totals, LLM-as-judge trace evaluations, rolling-baseline cost anomaly alerts, p50/p95/availability SLO alerting, and secret redaction. |
 | **Operations** | Liveness and readiness probes, a read-only settings dashboard, RFC 9457 error responses, request IDs on every response, and a Docker Compose stack with health-gated startup. |
 
 ---
@@ -595,7 +597,27 @@ All routes are prefixed with `/api`. Errors use **RFC 9457** `application/proble
 | `GET` | `/observability/status` | Exporter and redaction status. | user |
 | `GET` | `/observability/traces` | Recent traces. | admin |
 | `GET` | `/observability/traces/:traceId` | One trace with its span tree. | admin |
+| `GET` | `/observability/metrics` | Stage p50/p95 latencies and per-feature token totals. | admin |
+| `GET` | `/observability/slos` | Current p50/p95 latency and availability SLO compliance. | admin |
+| `GET` | `/observability/alerts` | Active cost anomaly and SLO breach alerts. | admin |
+| `POST` | `/observability/traces/:traceId/evaluate` | Score a trace with LLM-as-judge or heuristic rubric and store it. | admin |
+| `GET` | `/observability/traces/:traceId/evaluations` | Stored evaluation scores for a trace. | admin |
 | `POST` | `/observability/clear` | Clear the in-memory trace buffer. | admin |
+| `POST` | `/api-keys` | Issue a per-service `plk_` API key (SHA-256 hashed at rest). | admin |
+| `GET` | `/api-keys` | List issued service API keys (metadata only). | admin |
+| `POST` | `/api-keys/:id/rotate` | Rotate an active service API key. | admin |
+| `POST` | `/api-keys/:id/revoke` | Revoke a service API key immediately. | admin |
+| `GET` | `/usage/attribution` | Per-tenant and per-feature token/cost breakdown. | admin |
+| `GET` | `/usage/egress-audit` | Egress audit ledger across services, models, tokens, latency, and traces. | admin |
+| `POST` | `/llm/route` | Classify prompt complexity and pick a catalog model. | user |
+| `GET` | `/llm/cache/stats` | Semantic cache hit/miss and entry statistics. | admin |
+| `POST` | `/llm/fanout` | Execute independent completion prompts concurrently via `Promise.all`. | user |
+| `POST` | `/llm/batches` | Queue an asynchronous batch of completion items. | user |
+| `GET` | `/llm/batches/:id` | Check status and results for an async batch job. | user |
+| `POST` | `/llm/batches/:id/cancel` | Cancel a queued/running async batch job. | user |
+| `POST` | `/conversations/:id/messages/stream` | Stream an assistant conversation turn over SSE. | user |
+| `POST` | `/conversations/:id/compress/preview` | Preview extractive prompt compression savings before injection. | user |
+| `POST` | `/prompts/run/stream` | Stream a Prompt Studio execution over SSE. | user |
 
 ---
 
@@ -666,11 +688,13 @@ See [`docs/observability.md`](docs/observability.md) for details.
 | Topic | Location |
 | :--- | :--- |
 | Knowledge base index | [`docs/knowledge/index.md`](docs/knowledge/index.md) |
-| Architecture decisions (ADR-001 – ADR-019) | [`docs/knowledge/decisions`](docs/knowledge/decisions/index.md) |
-| Domain concepts | [`docs/knowledge/concepts`](docs/knowledge/concepts/index.md) |
+| Skills evidence map | [`docs/skills-evidence.md`](docs/skills-evidence.md) |
+| Architecture decisions (ADR-001 – ADR-020) | [`docs/knowledge/decisions`](docs/knowledge/decisions/index.md) |
+| Domain concepts & prefix caching | [`docs/knowledge/concepts`](docs/knowledge/concepts/index.md), [`prefix-caching.md`](docs/knowledge/concepts/prefix-caching.md) |
 | System topology and data model | [`docs/knowledge/architecture`](docs/knowledge/architecture/index.md) |
-| Runbooks and troubleshooting | [`docs/knowledge/operations`](docs/knowledge/operations/index.md) |
+| Runbooks and troubleshooting | [`docs/knowledge/operations`](docs/knowledge/operations/index.md), [`tracing-runbook.md`](docs/knowledge/operations/tracing-runbook.md), [`gateway-runbook.md`](docs/knowledge/operations/gateway-runbook.md) |
 | Provider benchmark, routing matrix and cost model | [`docs/model-benchmark.md`](docs/model-benchmark.md) |
+| Simulated cost savings & mock p50/p95 latency reports | [`cost-savings-simulated-stub.md`](docs/benchmark/results/cost-savings-simulated-stub.md), [`latency-before-after-mock-stub.md`](docs/benchmark/results/latency-before-after-mock-stub.md) |
 | Demo script | [`docs/demo-script.md`](docs/demo-script.md) |
 | Known limitations | [`docs/known-limitations.md`](docs/known-limitations.md) |
 | Design system | [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) |
