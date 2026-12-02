@@ -247,6 +247,24 @@
             </div>
           }
         }
+
+        @if (streamingContent()) {
+          <div class="message-row message-assistant message-streaming">
+            <div class="message-bubble">
+              <div class="message-header">
+                <div class="role-badge badge-assistant">Assistant (Streaming)</div>
+                <div class="message-meta">
+                  @if (streamingTtftMs() !== null) {
+                    <span class="token-tag">TTFT {{ streamingTtftMs() }}ms</span>
+                  }
+                </div>
+              </div>
+              <div class="message-content">
+                <pre class="content-text">{{ streamingContent() }}</pre>
+              </div>
+            </div>
+          </div>
+        }
       </div>
 
       <!-- Chat Input Area -->
@@ -263,12 +281,22 @@
           ></textarea>
 
           <div class="input-controls">
-            <span
-              class="input-estimate"
-              [attr.title]="inputTokensMethod() ? 'Method: ' + inputTokensMethod() : null"
-            >
-              @if (isEstimateApproximate()) {~}{{ currentInputTokensEstimate() }} tokens
-            </span>
+            <div class="input-controls-left">
+              <span
+                class="input-estimate"
+                [attr.title]="inputTokensMethod() ? 'Method: ' + inputTokensMethod() : null"
+              >
+                @if (isEstimateApproximate()) {~}{{ currentInputTokensEstimate() }} tokens
+              </span>
+              <label class="stream-toggle">
+                <input
+                  type="checkbox"
+                  [checked]="streamEnabled()"
+                  (change)="streamEnabled.set($any($event.target).checked)"
+                />
+                <span>Stream (SSE)</span>
+              </label>
+            </div>
 
             <button
               class="btn btn-primary"

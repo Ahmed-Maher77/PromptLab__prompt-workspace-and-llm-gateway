@@ -1,4 +1,5 @@
-import { Controller, Get, Post, Body, Param, Query } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, Query, HttpStatus, Req, Res } from '@nestjs/common';
+import { Request, Response } from 'express';
 import { PromptsService } from './prompts.service';
 import { CreatePromptDto } from './dto/create-prompt.dto';
 import { CreateVersionDto } from './dto/create-version.dto';
@@ -63,6 +64,51 @@ export class PromptsController {
     @IdempotencyKey() idempotencyKey?: string,
   ) {
     return this.promptsService.runPlayground(dto, userId, idempotencyKey);
+  }
+
+  @Post('run/stream')
+  @ThrottleUser()
+  async runPlaygroundStream(
+    @Body() dto: RunPlaygroundDto,
+    @CurrentUser('id') userId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+    @IdempotencyKey() idempotencyKey?: string,
+  ) {
+    res.status(HttpStatus.OK);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof (res as any).flushHeaders === 'function') {
+      (res as any).flushHeaders();
+    }
+
+    const abortController = new AbortController();
+    req.on('close', () => abortController.abort());
+
+    try {
+      for await (const event of this.promptsService.runPlaygroundStream(
+        dto,
+        userId,
+        idempotencyKey,
+        abortController.signal,
+      )) {
+        if (abortController.signal.aborted) break;
+        res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      }
+      if (!abortController.signal.aborted) {
+        res.write('event: end\ndata: [DONE]\n\n');
+      }
+    } catch (err: any) {
+      if (!abortController.signal.aborted) {
+        res.write(
+          `event: error\ndata: ${JSON.stringify({ message: err?.message || 'Streaming error' })}\n\n`,
+        );
+      }
+    } finally {
+      res.end();
+    }
   }
 }
 

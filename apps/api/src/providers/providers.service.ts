@@ -54,6 +54,10 @@ export interface CompletionResult {
   };
 }
 
+export type CompletionStreamEvent =
+  | { type: 'delta'; content: string; ttftMs?: number }
+  | { type: 'done'; result: CompletionResult & { ttftMs?: number } };
+
 @Injectable()
 export class ProvidersService {
   private readonly logger = new Logger(ProvidersService.name);
@@ -379,6 +383,234 @@ export class ProvidersService {
         errorType: 'gateway_unreachable',
         errorMessage: `Unable to reach LiteLLM Gateway at ${deploymentUrl}: ${msg}`,
         configurationHint: 'Verify that the LiteLLM gateway service is started (`npm run start:gateway` or Docker).',
+      };
+    }
+  }
+
+  /**
+   * Streams chat completion chunks over SSE from LiteLLM `/v1/chat/completions` (`stream: true`),
+   * measuring TTFT and falling back gracefully if the gateway responds with a single JSON payload.
+   */
+  async *executeChatCompletionStream(params: {
+    model: string;
+    provider?: string;
+    messages: Array<{ role: string; content: string }>;
+    temperature?: number;
+    maxTokens?: number;
+    responseFormat?: { type: 'json_object' };
+    timeoutMs?: number;
+    traceId?: string;
+    spanId?: string;
+    requestId?: string;
+    signal?: AbortSignal;
+  }): AsyncGenerator<CompletionStreamEvent> {
+    const startTime = Date.now();
+    const gatewayUrl = this.getGatewayUrl().replace(/\/$/, '');
+    const masterKey = this.getMasterKey();
+    const timeoutMs = params.timeoutMs ?? this.appConfig.LLM_REQUEST_TIMEOUT_MS;
+
+    const modelEntry = this.modelCatalog?.getModel
+      ? await this.modelCatalog.getModel(params.model)
+      : undefined;
+    const normalizedReq = normalizeProviderRequest({
+      model: params.model,
+      provider: params.provider || modelEntry?.provider,
+      messages: params.messages,
+      temperature: params.temperature,
+      maxTokens: params.maxTokens,
+      responseFormat: params.responseFormat,
+      stream: true,
+    });
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${masterKey}`,
+      Accept: 'text/event-stream',
+    };
+    if (params.traceId && params.spanId) {
+      headers['traceparent'] = `00-${params.traceId}-${params.spanId}-01`;
+      headers['x-litellm-trace-id'] = params.traceId;
+    }
+    if (params.requestId) {
+      headers['x-request-id'] = params.requestId;
+    }
+
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = params.signal
+      ? AbortSignal.any([timeoutSignal, params.signal])
+      : timeoutSignal;
+
+    try {
+      const response = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(normalizedReq.body),
+        signal,
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        const errResult = this.parseGatewayError(
+          response.status,
+          errorText,
+          params.model,
+          Date.now() - startTime,
+          modelEntry?.provider,
+        );
+        yield { type: 'done', result: errResult };
+        return;
+      }
+
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('text/event-stream') || !response.body) {
+        const data = (await response.json()) as Record<string, unknown>;
+        const normalizedRes = normalizeProviderResponse(data);
+        const content = normalizedRes.content;
+        const ttftMs = Date.now() - startTime;
+        if (content) {
+          yield { type: 'delta', content, ttftMs };
+        }
+        const promptTokens =
+          normalizedRes.usage.promptTokens ??
+          this.tokenCounter.countMessages(params.messages, params.model).tokens;
+        const completionTokens =
+          normalizedRes.usage.completionTokens ??
+          this.tokenCounter.countText(content, params.model).tokens;
+        const totalTokens = normalizedRes.usage.totalTokens ?? promptTokens + completionTokens;
+        const costCalc = await this.modelCatalog.calculateCost(params.model, promptTokens, completionTokens);
+        yield {
+          type: 'done',
+          result: {
+            success: true,
+            model: normalizedRes.model || params.model,
+            content,
+            latencyMs: Date.now() - startTime,
+            ttftMs,
+            cost: costCalc.cost,
+            costSource: costCalc.costSource,
+            usage: {
+              promptTokens,
+              completionTokens,
+              totalTokens,
+              source: normalizedRes.usage.totalTokens !== undefined ? 'provider-reported' : 'estimated',
+            },
+          },
+        };
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let accumulated = '';
+      let ttftMs: number | undefined;
+      let reportedModel = params.model;
+      let reportedUsage: { promptTokens?: number; completionTokens?: number; totalTokens?: number } = {};
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+
+          try {
+            const parsed = JSON.parse(payload) as Record<string, unknown>;
+            if (typeof parsed.model === 'string') {
+              reportedModel = parsed.model;
+            }
+            const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+            const deltaObj = (choices[0] as Record<string, unknown> | undefined)?.delta as
+              | Record<string, unknown>
+              | undefined;
+            const chunk = typeof deltaObj?.content === 'string' ? deltaObj.content : '';
+            if (chunk) {
+              if (ttftMs === undefined) {
+                ttftMs = Date.now() - startTime;
+              }
+              accumulated += chunk;
+              yield { type: 'delta', content: chunk, ttftMs };
+            }
+            if (parsed.usage && typeof parsed.usage === 'object') {
+              const u = parsed.usage as Record<string, unknown>;
+              reportedUsage = {
+                promptTokens: typeof u.prompt_tokens === 'number' ? u.prompt_tokens : reportedUsage.promptTokens,
+                completionTokens:
+                  typeof u.completion_tokens === 'number' ? u.completion_tokens : reportedUsage.completionTokens,
+                totalTokens: typeof u.total_tokens === 'number' ? u.total_tokens : reportedUsage.totalTokens,
+              };
+            }
+          } catch {
+            // ignore malformed SSE chunk
+          }
+        }
+      }
+
+      const promptTokens =
+        reportedUsage.promptTokens ??
+        this.tokenCounter.countMessages(params.messages, params.model).tokens;
+      const completionTokens =
+        reportedUsage.completionTokens ??
+        this.tokenCounter.countText(accumulated, params.model).tokens;
+      const totalTokens = reportedUsage.totalTokens ?? promptTokens + completionTokens;
+
+      const costHeader = response.headers.get('x-litellm-response-cost');
+      let cost: number | null = null;
+      let costSource: 'provider-reported' | 'catalog-estimate' = 'catalog-estimate';
+      if (costHeader && !isNaN(parseFloat(costHeader))) {
+        cost = parseFloat(costHeader);
+        costSource = 'provider-reported';
+      } else {
+        const calc = await this.modelCatalog.calculateCost(params.model, promptTokens, completionTokens);
+        cost = calc.cost;
+        costSource = calc.costSource;
+      }
+
+      yield {
+        type: 'done',
+        result: {
+          success: true,
+          model: reportedModel,
+          content: accumulated,
+          latencyMs: Date.now() - startTime,
+          ttftMs,
+          cost,
+          costSource,
+          usage: {
+            promptTokens,
+            completionTokens,
+            totalTokens,
+            source: reportedUsage.totalTokens !== undefined ? 'provider-reported' : 'estimated',
+          },
+        },
+      };
+    } catch (err: unknown) {
+      const latencyMs = Date.now() - startTime;
+      const isTimeout = err instanceof Error && err.name === 'TimeoutError';
+      yield {
+        type: 'done',
+        result: isTimeout
+          ? {
+              success: false,
+              model: params.model,
+              latencyMs,
+              errorType: 'timeout',
+              errorMessage: `Streaming request timed out after ${timeoutMs}ms.`,
+            }
+          : {
+              success: false,
+              model: params.model,
+              latencyMs,
+              errorType: 'gateway_unreachable',
+              errorMessage: `Streaming connection to gateway failed: ${err instanceof Error ? err.message : String(err)}`,
+            },
       };
     }
   }

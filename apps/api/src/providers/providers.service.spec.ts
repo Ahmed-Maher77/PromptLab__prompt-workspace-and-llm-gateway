@@ -468,5 +468,46 @@ describe('ProvidersService', () => {
       expect(res.fallback?.used).toBe(false);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
+
+    it('streams SSE delta chunks and final usage/TTFT from executeChatCompletionStream', async () => {
+      const encoder = new TextEncoder();
+      const chunks = [
+        'data: {"model":"gpt-4o-mini","choices":[{"delta":{"content":"Hello "}}]}\n\n',
+        'data: {"model":"gpt-4o-mini","choices":[{"delta":{"content":"world"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n',
+        'data: [DONE]\n\n',
+      ];
+      let idx = 0;
+      const body = {
+        getReader: () => ({
+          read: async () =>
+            idx < chunks.length
+              ? { done: false, value: encoder.encode(chunks[idx++]) }
+              : { done: true, value: undefined },
+        }),
+      };
+
+      jest.spyOn(global, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        headers: {
+          get: (h: string) => (h.toLowerCase() === 'content-type' ? 'text/event-stream' : null),
+        },
+        body,
+      } as unknown as Response);
+
+      const events: any[] = [];
+      for await (const ev of service.executeChatCompletionStream({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hi' }],
+      })) {
+        events.push(ev);
+      }
+
+      const deltas = events.filter((e) => e.type === 'delta').map((e) => e.content);
+      expect(deltas).toEqual(['Hello ', 'world']);
+      const doneEv = events.find((e) => e.type === 'done');
+      expect(doneEv?.result.success).toBe(true);
+      expect(doneEv?.result.content).toBe('Hello world');
+      expect(doneEv?.result.usage?.totalTokens).toBe(12);
+    });
   });
 });

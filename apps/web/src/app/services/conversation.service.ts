@@ -1,8 +1,9 @@
-import { Injectable } from '@angular/core';
+import { Injectable, inject } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { Observable } from 'rxjs';
 import { generateIdempotencyKey } from '../utils/uuid.util';
 import { retryTransientErrors } from '../utils/http-retry.util';
+import { AuthService } from './auth.service';
 
 export interface ConversationSummary {
   id: string;
@@ -162,11 +163,29 @@ export interface ResumeResult {
   message: string;
 }
 
+export type StreamMessageEvent =
+  | { type: 'meta'; traceId?: string; requestId: string; model: string; cacheHit: boolean }
+  | { type: 'delta'; content: string; ttftMs?: number }
+  | {
+      type: 'done';
+      result: {
+        success: boolean;
+        content?: string;
+        latencyMs?: number;
+        ttftMs?: number;
+        traceId?: string;
+        cacheHit?: boolean;
+        errorMessage?: string;
+      };
+    }
+  | { type: 'error'; error?: { message?: string }; message?: string };
+
 @Injectable({
   providedIn: 'root',
 })
 export class ConversationService {
   private readonly baseUrl = '/api/conversations';
+  private readonly authService = inject(AuthService, { optional: true });
 
   constructor(private readonly http: HttpClient) {}
 
@@ -210,6 +229,87 @@ export class ConversationService {
     return this.http
       .post<SendMessageResponse>(`${this.baseUrl}/${id}/messages`, { content }, { headers })
       .pipe(retryTransientErrors());
+  }
+
+  /**
+   * Streams an assistant reply over Server-Sent Events (`POST /api/conversations/:id/messages/stream`)
+   * using Fetch + ReadableStream and emits parsed meta/delta/done/error events.
+   */
+  sendMessageStream(
+    id: string,
+    content: string,
+    idempotencyKey?: string,
+    options?: { compressPrompt?: boolean; useSemanticCache?: boolean },
+  ): Observable<StreamMessageEvent> {
+    const key = idempotencyKey || generateIdempotencyKey();
+    const token = this.authService?.getToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      'Idempotency-Key': key,
+    };
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    return new Observable<StreamMessageEvent>((subscriber) => {
+      const abortController = new AbortController();
+
+      (async () => {
+        try {
+          const response = await fetch(`${this.baseUrl}/${id}/messages/stream`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              content,
+              ...(options?.compressPrompt !== undefined ? { compressPrompt: options.compressPrompt } : {}),
+              ...(options?.useSemanticCache !== undefined
+                ? { useSemanticCache: options.useSemanticCache }
+                : {}),
+            }),
+            signal: abortController.signal,
+          });
+
+          if (!response.ok || !response.body) {
+            const text = await response.text().catch(() => response.statusText);
+            subscriber.error({ status: response.status, error: { message: text || 'Stream failed' } });
+            return;
+          }
+
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+
+            for (const rawLine of lines) {
+              const line = rawLine.trim();
+              if (!line.startsWith('data:')) continue;
+              const payload = line.slice(5).trim();
+              if (!payload || payload === '[DONE]') continue;
+              try {
+                const parsed = JSON.parse(payload) as StreamMessageEvent;
+                subscriber.next(parsed);
+              } catch {
+                // ignore malformed SSE line
+              }
+            }
+          }
+          subscriber.complete();
+        } catch (err) {
+          if (!abortController.signal.aborted) {
+            subscriber.error(err);
+          }
+        }
+      })();
+
+      return () => abortController.abort();
+    });
   }
 
   previewCompaction(id: string, compactThroughSequence?: number, idempotencyKey?: string): Observable<CompactionPreviewResult> {

@@ -76,6 +76,9 @@ export class ConversationsComponent implements OnInit, OnDestroy {
   messageInput = signal<string>('');
   chatError = signal<string | null>(null);
   currentSendMessageKey: string | null = null;
+  streamEnabled = signal<boolean>(false);
+  streamingContent = signal<string>('');
+  streamingTtftMs = signal<number | null>(null);
 
   // New Conversation Modal
   showNewModal = signal<boolean>(false);
@@ -301,6 +304,11 @@ export class ConversationsComponent implements OnInit, OnDestroy {
       return;
     }
 
+    if (this.streamEnabled()) {
+      this.sendMessageViaStream(conv.id, text);
+      return;
+    }
+
     if (!this.currentSendMessageKey) {
       this.currentSendMessageKey = generateIdempotencyKey();
     }
@@ -342,6 +350,55 @@ export class ConversationsComponent implements OnInit, OnDestroy {
         }
         // Keep the idempotency key only for unknown outcomes (network error, 502/503/504, 409 REQUEST_IN_PROGRESS).
         // Rotate it on every other error (reading `code` from problem-details body).
+        if (!isUnknownOutcomeError(err)) {
+          this.currentSendMessageKey = null;
+        }
+      },
+    });
+  }
+
+  sendMessageViaStream(conversationId: string, text: string): void {
+    if (!this.currentSendMessageKey) {
+      this.currentSendMessageKey = generateIdempotencyKey();
+    }
+    const idempotencyKey = this.currentSendMessageKey;
+
+    this.sendingMessage.set(true);
+    this.chatError.set(null);
+    this.streamingContent.set('');
+    this.streamingTtftMs.set(null);
+    this.liveStatus.set('Streaming reply...');
+
+    this.conversationService.sendMessageStream(conversationId, text, idempotencyKey).subscribe({
+      next: (ev) => {
+        if (ev.type === 'delta') {
+          this.streamingContent.update((prev) => prev + ev.content);
+          if (ev.ttftMs !== undefined && this.streamingTtftMs() === null) {
+            this.streamingTtftMs.set(ev.ttftMs);
+          }
+        } else if (ev.type === 'done') {
+          this.currentSendMessageKey = null;
+          this.messageInput.set('');
+          this.inputTokensCount.set(0);
+          this.inputTokensMethod.set(null);
+          this.sendingMessage.set(false);
+          this.streamingContent.set('');
+          if (ev.result.success) {
+            this.liveStatus.set('Assistant replied');
+          } else {
+            this.chatError.set(ev.result.errorMessage || 'Streaming failed.');
+          }
+          this.selectConversation(conversationId, true);
+        } else if (ev.type === 'error') {
+          this.sendingMessage.set(false);
+          this.streamingContent.set('');
+          this.chatError.set(ev.error?.message || ev.message || 'Streaming error');
+        }
+      },
+      error: (err) => {
+        this.sendingMessage.set(false);
+        this.streamingContent.set('');
+        this.chatError.set(toApiErrorMessage(err, 'Failed to stream message.'));
         if (!isUnknownOutcomeError(err)) {
           this.currentSendMessageKey = null;
         }

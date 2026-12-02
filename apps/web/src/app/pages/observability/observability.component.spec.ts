@@ -266,4 +266,66 @@ describe('ObservabilityComponent', () => {
     fixture.destroy();
     // fakeAsync fails the test if a timer is still queued after this point.
   }));
+
+  it('renders p50/p95 stage latencies, per-feature token usage, and SLO/cost alerts when metrics load', () => {
+    mockObservabilityService.getMetrics = jasmine.createSpy('getMetrics').and.returnValue(
+      of({
+        totalTraces: 4,
+        stageLatencies: [
+          { stage: 'quota_reserve', count: 4, errorCount: 0, p50Ms: 12, p95Ms: 25, avgMs: 14, maxMs: 25 },
+          { stage: 'gateway_call', count: 4, errorCount: 0, p50Ms: 180, p95Ms: 320, avgMs: 195, maxMs: 320 },
+        ],
+        featureUsage: [
+          { feature: 'prompt_studio', traceCount: 4, inputTokens: 120, outputTokens: 80, totalTokens: 200, estimatedCostUsd: 0.002 },
+        ],
+        sloStatus: {
+          targets: { p50LatencyMs: 1500, p95LatencyMs: 4000, availability: 0.995 },
+          observed: {
+            totalRequests: 4,
+            availabilityDenominator: 4,
+            successCount: 4,
+            errorCount: 0,
+            rateLimitedCount: 0,
+            availability: 1,
+            p50LatencyMs: 200,
+            p95LatencyMs: 350,
+            errorBudgetRemainingPct: 100,
+          },
+          compliance: { p50Met: true, p95Met: true, availabilityMet: true, allMet: true },
+        },
+        costAnomalyAlertCount: 1,
+        sloAlertCount: 0,
+      }),
+    );
+    mockObservabilityService.getAlerts = jasmine.createSpy('getAlerts').and.returnValue(
+      of({
+        costAnomalies: [
+          {
+            id: 'anom-1',
+            timestamp: '2026-12-02T12:00:00Z',
+            traceId: 'trace-1',
+            feature: 'prompt_studio',
+            model: 'gpt-4o',
+            metric: 'tokens',
+            observedValue: 5000,
+            baselineMean: 200,
+            threshold: 600,
+            severity: 'warning',
+            message: 'Token spend spike for feature "prompt_studio"',
+          },
+        ],
+        sloAlerts: [],
+      }),
+    );
+
+    component.loadData();
+    fixture.detectChanges();
+
+    const text = (fixture.nativeElement as HTMLElement).textContent || '';
+    expect(text).toContain('Pipeline Stage Latency');
+    expect(text).toContain('quota_reserve');
+    expect(text).toContain('320ms');
+    expect(text).toContain('prompt_studio');
+    expect(text).toContain('Token spend spike');
+  });
 });

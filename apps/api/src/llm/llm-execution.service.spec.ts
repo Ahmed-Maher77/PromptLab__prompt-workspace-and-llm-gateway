@@ -567,6 +567,74 @@ describe('LlmExecutionService', () => {
       ]);
       expect(batchResults).toHaveLength(2);
     });
+
+    it('streams deltas via executeStream and reuses SemanticCacheService on repeated prompts', async () => {
+      const { SemanticCacheService } = require('./semantic-cache/semantic-cache.service');
+      const { LocalDeterministicEmbedder } = require('./semantic-cache/local-deterministic.embedder');
+      const cache = new SemanticCacheService(new LocalDeterministicEmbedder(), {
+        SEMANTIC_CACHE_ENABLED: true,
+        SEMANTIC_CACHE_THRESHOLD: 0.85,
+      });
+
+      const streamProviderMock = {
+        ...providersServiceMock,
+        executeChatCompletionStream: jest.fn(async function* () {
+          yield { type: 'delta', content: 'Streamed ', ttftMs: 12 };
+          yield { type: 'delta', content: 'reply', ttftMs: 12 };
+          yield {
+            type: 'done',
+            result: {
+              success: true,
+              model: 'gpt-4o-mini',
+              content: 'Streamed reply',
+              latencyMs: 30,
+              ttftMs: 12,
+              cost: 0.0001,
+              costSource: 'catalog-estimate',
+              usage: { promptTokens: 10, completionTokens: 2, totalTokens: 12, source: 'provider-reported' },
+            },
+          };
+        }),
+      };
+
+      const svc = new LlmExecutionService(
+        usageServiceMock as any,
+        observabilityServiceMock as any,
+        streamProviderMock as any,
+        modelCatalogMock as any,
+        undefined,
+        cache,
+      );
+
+      const firstEvents: any[] = [];
+      for await (const ev of svc.executeStream({
+        ...baseParams,
+        messages: [{ role: 'user', content: 'Stream me a greeting' }],
+        useSemanticCache: true,
+      })) {
+        firstEvents.push(ev);
+      }
+
+      expect(firstEvents.filter((e) => e.type === 'delta').map((e) => e.content)).toEqual([
+        'Streamed ',
+        'reply',
+      ]);
+      expect(firstEvents.find((e) => e.type === 'done')?.result.cacheHit).toBe(false);
+      expect(streamProviderMock.executeChatCompletionStream).toHaveBeenCalledTimes(1);
+
+      const cachedEvents: any[] = [];
+      for await (const ev of svc.executeStream({
+        ...baseParams,
+        messages: [{ role: 'user', content: 'Stream me a greeting' }],
+        useSemanticCache: true,
+      })) {
+        cachedEvents.push(ev);
+      }
+
+      expect(cachedEvents.find((e) => e.type === 'meta')?.cacheHit).toBe(true);
+      expect(cachedEvents.find((e) => e.type === 'done')?.result.cacheHit).toBe(true);
+      expect(streamProviderMock.executeChatCompletionStream).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

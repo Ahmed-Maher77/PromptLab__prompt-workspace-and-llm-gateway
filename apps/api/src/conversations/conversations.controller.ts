@@ -8,7 +8,10 @@ import {
   Query,
   HttpCode,
   HttpStatus,
+  Req,
+  Res,
 } from '@nestjs/common';
+import { Request, Response } from 'express';
 import { ConversationsService } from './conversations.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 import { SendMessageDto } from './dto/send-message.dto';
@@ -75,6 +78,53 @@ export class ConversationsController {
     @IdempotencyKey() idempotencyKey?: string,
   ) {
     return this.conversationsService.sendMessage(id, dto, userId, idempotencyKey);
+  }
+
+  @Post(':id/messages/stream')
+  @ThrottleUser()
+  async sendMessageStream(
+    @Param('id') id: string,
+    @CurrentUser('id') userId: string,
+    @Body() dto: SendMessageDto,
+    @Req() req: Request,
+    @Res() res: Response,
+    @IdempotencyKey() idempotencyKey?: string,
+  ) {
+    res.status(HttpStatus.OK);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof (res as any).flushHeaders === 'function') {
+      (res as any).flushHeaders();
+    }
+
+    const abortController = new AbortController();
+    req.on('close', () => abortController.abort());
+
+    try {
+      for await (const event of this.conversationsService.sendMessageStream(
+        id,
+        dto,
+        userId,
+        idempotencyKey,
+        abortController.signal,
+      )) {
+        if (abortController.signal.aborted) break;
+        res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      }
+      if (!abortController.signal.aborted) {
+        res.write('event: end\ndata: [DONE]\n\n');
+      }
+    } catch (err: any) {
+      if (!abortController.signal.aborted) {
+        res.write(
+          `event: error\ndata: ${JSON.stringify({ message: err?.message || 'Streaming error' })}\n\n`,
+        );
+      }
+    } finally {
+      res.end();
+    }
   }
 
   @Post(':id/compact/preview')

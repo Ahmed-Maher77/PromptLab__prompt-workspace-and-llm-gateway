@@ -431,4 +431,58 @@ export class PromptsService {
       resolvedPrompt: preview.resolvedPrompt,
     };
   }
+
+  /**
+   * Streams a playground prompt execution over SSE while honoring prefix-stable assembly,
+   * optional semantic caching, and complexity routing.
+   */
+  async *runPlaygroundStream(
+    dto: RunPlaygroundDto,
+    userId: string,
+    idempotencyKey?: string,
+    signal?: AbortSignal,
+  ) {
+    const preview = this.resolveTemplate({
+      templateBody: dto.templateBody,
+      variables: dto.variables,
+      examples: dto.examples,
+    });
+
+    if (preview.missingVariables.length > 0) {
+      throw new BadRequestException(
+        `Cannot run prompt: missing required variable(s): ${preview.missingVariables.join(', ')}`,
+      );
+    }
+
+    let messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+    if (dto.systemPrompt?.trim() || (dto.examples && dto.examples.length > 0)) {
+      const basePreview = this.resolveTemplate({
+        templateBody: dto.templateBody,
+        variables: dto.variables,
+      });
+      messages = assemblePrefixStableMessages({
+        systemPrompt: dto.systemPrompt,
+        fewShotExamples: dto.examples,
+        userInput: basePreview.resolvedPrompt,
+      });
+    } else {
+      messages = [{ role: 'user', content: preview.resolvedPrompt }];
+    }
+
+    yield* this.llmExecutionService.executeStream({
+      userId,
+      operation: 'playground.execute',
+      feature: 'prompt_studio',
+      model: dto.model,
+      provider: 'gateway',
+      name: `Playground Stream (${dto.model})`,
+      messages,
+      temperature: dto.temperature,
+      maxTokens: dto.maxTokens,
+      autoRoute: dto.autoRoute,
+      useSemanticCache: dto.useSemanticCache,
+      idempotencyKey,
+      signal,
+    });
+  }
 }

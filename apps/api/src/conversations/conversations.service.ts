@@ -622,6 +622,137 @@ export class ConversationsService {
   }
 
   /**
+   * Streams an assistant reply over SSE via LlmExecutionService.executeStream,
+   * persisting the completed turn atomically to PostgreSQL once streaming finishes.
+   */
+  async *sendMessageStream(
+    id: string,
+    dto: SendMessageDto,
+    userId: string,
+    idempotencyKey?: string,
+    signal?: AbortSignal,
+  ) {
+    if (!dto.content || dto.content.trim().length === 0) {
+      throw new BadRequestException('Message content cannot be empty.');
+    }
+
+    const retrievalStart = new Date();
+    const conv = await this.loadContextState(id, userId);
+    const retrievalEnd = new Date();
+
+    const policy = await this.modelCatalog.getModelContextPolicy(conv.model);
+    const counter = this.tokenCounter.createCounter(conv.model, conv.provider);
+    const inspection = assembleConversationContext(conv, dto.content.trim(), policy, counter);
+
+    if (inspection.essentialTokensExceeded || !inspection.withinBudget) {
+      throw conflict('CONTEXT_BUDGET_EXCEEDED');
+    }
+
+    let messagesPayload = inspection.assembledMessages.map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+
+    const preSpans = [
+      {
+        name: 'retrieval.context',
+        stage: 'retrieval',
+        startTime: retrievalStart,
+        endTime: retrievalEnd,
+        status: 'ok' as const,
+        attributes: { conversationId: conv.id, messageCount: conv.messages.length },
+      },
+    ];
+
+    if (dto.compressPrompt) {
+      const compressStart = new Date();
+      const compressed = compressPromptMessages(messagesPayload, {
+        level: dto.compressionLevel ?? 'moderate',
+        targetMaxTokens: inspection.inputBudget,
+        tokenCounter: counter,
+      });
+      messagesPayload = compressed.messages;
+      preSpans.push({
+        name: 'compaction.compress',
+        stage: 'compaction',
+        startTime: compressStart,
+        endTime: new Date(),
+        status: 'ok',
+        attributes: {
+          conversationId: conv.id,
+          messageCount: compressed.messages.length,
+        },
+      });
+    }
+
+    for await (const ev of this.llmExecutionService.executeStream({
+      userId: conv.ownerId,
+      operation: 'conversation.turn',
+      feature: 'conversations',
+      model: conv.model,
+      provider: conv.provider,
+      name: `Conversation Turn Stream (${conv.model})`,
+      conversationId: conv.id,
+      messages: messagesPayload,
+      temperature: 0.7,
+      maxTokens: 1024,
+      idempotencyKey,
+      useSemanticCache: dto.useSemanticCache,
+      preSpans,
+      signal,
+    })) {
+      if (ev.type === 'done' && ev.result.success && !ev.result.isReplay) {
+        const persisted = await this.prisma.$transaction(async (tx) => {
+          const updatedConv = await tx.conversation.update({
+            where: { id: conv.id },
+            data: { lastSequence: { increment: 2 }, updatedAt: new Date() },
+            select: { lastSequence: true },
+          });
+          const assistantSeq = updatedConv.lastSequence;
+          const userSeq = assistantSeq - 1;
+          const uMsg = await tx.conversationMessage.create({
+            data: {
+              conversationId: conv.id,
+              requestId: ev.result.requestId,
+              role: 'user',
+              content: dto.content.trim(),
+              sequenceNumber: userSeq,
+              status: 'complete',
+              inputTokens: this.tokenCounter.countText(dto.content, conv.model, conv.provider).tokens,
+              tokenUsageSource: 'estimated',
+            },
+          });
+          const aMsg = await tx.conversationMessage.create({
+            data: {
+              conversationId: conv.id,
+              requestId: ev.result.requestId,
+              role: 'assistant',
+              content: ev.result.content || '',
+              sequenceNumber: assistantSeq,
+              status: 'complete',
+              inputTokens: ev.result.usage?.promptTokens ?? 0,
+              outputTokens: ev.result.usage?.completionTokens ?? 0,
+              tokenUsageSource: fromApiTokenUsageSource(ev.result.usage?.source || 'estimated'),
+            },
+          });
+          return { userMessage: toApiMessage(uMsg), assistantMessage: toApiMessage(aMsg) };
+        });
+
+        yield {
+          type: 'done' as const,
+          result: {
+            ...ev.result,
+            userMessage: persisted.userMessage,
+            assistantMessage: persisted.assistantMessage,
+          },
+        };
+      } else {
+        yield ev;
+      }
+    }
+  }
+
+  /**
    * Identifies whether a Prisma P2002 unique constraint violation is specifically
    * for the requestId constraint (conversationId, requestId, role).
    * Non-requestId collisions (e.g. sequenceNumber) must not be treated as already persisted.

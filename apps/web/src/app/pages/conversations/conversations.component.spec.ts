@@ -653,4 +653,31 @@ describe('ConversationsComponent', () => {
     expect(component.chatError()).toBe('Database is down');
     expect(component.loadingDetail()).toBeFalse();
   });
+
+  it('streams assistant deltas over SSE when streamEnabled is toggled on', () => {
+    const stream$ = new Subject<any>();
+    mockConversationService.sendMessageStream = jasmine
+      .createSpy('sendMessageStream')
+      .and.returnValue(stream$.asObservable());
+
+    component.streamEnabled.set(true);
+    component.messageInput.set('Hello streaming');
+    component.sendMessage();
+
+    expect(mockConversationService.sendMessageStream).toHaveBeenCalledWith(
+      'c-1',
+      'Hello streaming',
+      jasmine.any(String),
+    );
+    expect(component.sendingMessage()).toBeTrue();
+
+    stream$.next({ type: 'delta', content: 'Chunk 1 ', ttftMs: 12 });
+    expect(component.streamingContent()).toBe('Chunk 1 ');
+    expect(component.streamingTtftMs()).toBe(12);
+
+    stream$.next({ type: 'done', result: { success: true, content: 'Chunk 1 ', ttftMs: 12 } });
+    expect(component.sendingMessage()).toBeFalse();
+    expect(component.streamingContent()).toBe('');
+    expect(component.messageInput()).toBe('');
+  });
 });

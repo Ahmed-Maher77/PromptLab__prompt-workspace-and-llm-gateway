@@ -67,6 +67,12 @@ export interface LlmExecutionResult extends CompletionResult {
   routingDecision?: RoutingDecision;
 }
 
+export type LlmStreamEvent =
+  | { type: 'meta'; traceId?: string; requestId: string; model: string; cacheHit: boolean }
+  | { type: 'delta'; content: string; ttftMs?: number }
+  | { type: 'done'; result: LlmExecutionResult & { ttftMs?: number } }
+  | { type: 'error'; error: { code?: string; message: string; traceId?: string } };
+
 @Injectable()
 export class LlmExecutionService {
   private readonly logger = new Logger(LlmExecutionService.name);
@@ -535,6 +541,289 @@ export class LlmExecutionService {
     };
 
     return finalResult;
+  }
+
+  /**
+   * Streams an LLM completion over SSE while preserving semantic cache reuse,
+   * two-phase quota reservation/reconciliation, and distributed tracing.
+   */
+  async *executeStream(
+    params: ExecuteLlmParams & { signal?: AbortSignal },
+  ): AsyncGenerator<LlmStreamEvent> {
+    const ambient = getTraceContext();
+    const tenantId = params.tenantId ?? ambient?.tenantId;
+    const serviceName = params.serviceName ?? ambient?.serviceName;
+    const serviceKeyId = params.serviceKeyId ?? ambient?.serviceKeyId;
+    let effectiveModel = params.model;
+    let effectiveProvider = params.provider || 'gateway';
+    let routingDecision: RoutingDecision | undefined;
+
+    const requestId =
+      params.idempotencyKey ||
+      `req-${params.operation.replace('.', '-')}-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+
+    const trace = this.observabilityService.startTrace({
+      name: params.name || `${params.operation} (${effectiveModel})`,
+      operation: params.operation,
+      feature: params.feature,
+      model: effectiveModel,
+      provider: effectiveProvider,
+      userId: params.userId,
+      metadata: { requestId, conversationId: params.conversationId, streaming: true },
+    });
+
+    if (params.preSpans && trace?.recordPreSpan) {
+      for (const pre of params.preSpans) {
+        trace.recordPreSpan(pre);
+      }
+    }
+
+    if (params.autoRoute && this.modelRouter) {
+      const routeSpan = trace?.startSpan('router.classify', { 'span.stage': 'routing' });
+      routingDecision = await this.modelRouter.selectModel({
+        messages: params.messages,
+        preferredModel: params.model,
+        taskTypeHint: params.taskTypeHint,
+      });
+      effectiveModel = routingDecision.selectedModel;
+      effectiveProvider = routingDecision.provider || effectiveProvider;
+      routeSpan?.end('ok', { selectedModel: effectiveModel, tier: routingDecision.tier });
+    }
+
+    const cacheEnabled = this.semanticCache?.isEnabled(params.useSemanticCache) ?? false;
+    const partitionKey =
+      cacheEnabled && this.semanticCache
+        ? this.semanticCache.buildPartitionKey({
+            userId: params.userId,
+            tenantId,
+            model: effectiveModel,
+            temperature: params.temperature,
+            responseFormat: params.responseFormat,
+          })
+        : undefined;
+
+    if (cacheEnabled && this.semanticCache && partitionKey) {
+      const cacheSpan = trace?.startSpan('semantic_cache.lookup', { 'span.stage': 'semantic_cache' });
+      const lookup = await this.semanticCache.lookup({
+        partitionKey,
+        messages: params.messages,
+        threshold: params.semanticCacheThreshold,
+      });
+      cacheSpan?.end('ok', { cacheHit: lookup.hit, similarity: lookup.similarity });
+      if (lookup.hit && lookup.entry) {
+        yield {
+          type: 'meta',
+          traceId: trace?.traceId,
+          requestId,
+          model: lookup.entry.model || effectiveModel,
+          cacheHit: true,
+        };
+        if (lookup.entry.content) {
+          yield { type: 'delta', content: lookup.entry.content, ttftMs: 1 };
+        }
+        trace?.complete({
+          status: 'success',
+          usage: lookup.entry.usage,
+          cost: 0,
+          metadata: { cacheHit: true, streaming: true },
+        });
+        yield {
+          type: 'done',
+          result: {
+            success: true,
+            model: lookup.entry.model || effectiveModel,
+            content: lookup.entry.content,
+            latencyMs: 1,
+            ttftMs: 1,
+            usage: lookup.entry.usage,
+            cost: 0,
+            costSource: lookup.entry.costSource,
+            traceId: trace?.traceId,
+            requestId,
+            cacheHit: true,
+            cacheSimilarity: lookup.similarity,
+          },
+        };
+        return;
+      }
+    }
+
+    const inputEstimate = this.tokenCounter
+      ? this.tokenCounter.countMessages(params.messages, effectiveModel, effectiveProvider).tokens
+      : params.messages.reduce((sum, m) => sum + (this.providersService.estimateTokens(m.content, effectiveModel) || 1), 0);
+    const estimatedTokens = Math.max(1, inputEstimate + (params.maxTokens || 1024));
+
+    let reserved = false;
+    let completionResult: (CompletionResult & { ttftMs?: number }) | undefined;
+    let executionError: any;
+    let llmSpan: any;
+    const reserveSpan = trace?.startSpan('quota.reserve', { estimatedTokens, requestId });
+
+    try {
+      const reservation = await this.usageService.reserveUsage({
+        requestId,
+        userId: params.userId,
+        model: effectiveModel,
+        provider: effectiveProvider,
+        estimatedTokens,
+        conversationId: params.conversationId,
+        operation: toUsageOperation(params.operation),
+        tenantId,
+        feature: params.feature,
+        serviceName,
+        serviceKeyId,
+        traceId: trace?.traceId,
+      });
+
+      if (reservation.created === false) {
+        const existing = reservation.record;
+        if (existing?.status === 'reconciled' && existing.responseBody) {
+          const stored = existing.responseBody as unknown as StoredLlmResponse;
+          reserveSpan?.end('ok', { replayed: true });
+          yield { type: 'meta', traceId: trace?.traceId, requestId, model: stored.model, cacheHit: false };
+          if (stored.content) yield { type: 'delta', content: stored.content, ttftMs: 1 };
+          trace?.complete({ status: 'success', usage: stored.usage, cost: stored.cost ?? null });
+          yield {
+            type: 'done',
+            result: {
+              success: stored.success,
+              content: stored.content,
+              model: stored.model,
+              latencyMs: stored.latencyMs,
+              usage: stored.usage,
+              cost: stored.cost ?? null,
+              costSource: stored.costSource,
+              traceId: trace?.traceId,
+              requestId,
+              isReplay: true,
+            },
+          };
+          return;
+        }
+        throw conflict('REQUEST_IN_PROGRESS');
+      }
+
+      reserved = true;
+      reserveSpan?.end('ok');
+
+      yield {
+        type: 'meta',
+        traceId: trace?.traceId,
+        requestId,
+        model: effectiveModel,
+        cacheHit: false,
+      };
+
+      llmSpan = trace?.startSpan('litellm.chat_completion', { model: effectiveModel, streaming: true });
+      for await (const ev of this.providersService.executeChatCompletionStream({
+        model: effectiveModel,
+        provider: effectiveProvider,
+        messages: params.messages,
+        temperature: params.temperature,
+        maxTokens: params.maxTokens,
+        responseFormat: params.responseFormat,
+        traceId: trace?.traceId,
+        spanId: llmSpan?.id,
+        requestId,
+        signal: params.signal,
+      })) {
+        if (ev.type === 'delta') {
+          yield { type: 'delta', content: ev.content, ttftMs: ev.ttftMs };
+        } else {
+          completionResult = ev.result;
+        }
+      }
+
+      llmSpan?.end(completionResult?.success ? 'ok' : 'error', {
+        latencyMs: completionResult?.latencyMs,
+        ttftMs: completionResult?.ttftMs,
+        errorCode: completionResult?.errorType,
+      });
+
+      if (
+        cacheEnabled &&
+        this.semanticCache &&
+        partitionKey &&
+        completionResult?.success &&
+        completionResult.content
+      ) {
+        await this.semanticCache
+          .storeResponse({
+            partitionKey,
+            messages: params.messages,
+            value: {
+              content: completionResult.content,
+              model: completionResult.model || effectiveModel,
+              usage: completionResult.usage ?? {
+                promptTokens: inputEstimate,
+                completionTokens: 0,
+                totalTokens: inputEstimate,
+                source: 'estimated',
+              },
+              cost: completionResult.cost ?? null,
+              costSource: completionResult.costSource,
+            },
+          })
+          .catch(() => undefined);
+      }
+
+      const result: LlmExecutionResult & { ttftMs?: number } = {
+        ...(completionResult ?? {
+          success: false,
+          model: effectiveModel,
+          latencyMs: 0,
+          errorType: 'provider_error',
+          errorMessage: 'Stream ended without completion result.',
+        }),
+        cost: completionResult?.cost ?? null,
+        traceId: trace?.traceId,
+        requestId,
+        cacheHit: false,
+        ...(routingDecision ? { routingDecision } : {}),
+      };
+      yield { type: 'done', result };
+    } catch (err: any) {
+      executionError = err;
+      if (!reserved) reserveSpan?.end('error', { error: err?.message || String(err) });
+      else llmSpan?.end('error', { error: err?.message || String(err) });
+      yield {
+        type: 'error',
+        error: {
+          code: err?.response?.code || err?.response?.error || 'STREAM_ERROR',
+          message: err?.message || String(err),
+          traceId: trace?.traceId,
+        },
+      };
+    } finally {
+      if (reserved) {
+        const reconcileSpan = trace?.startSpan('quota.reconcile', { requestId });
+        const isSuccess = Boolean(completionResult?.success);
+        await this.usageService
+          .reconcileUsage({
+            requestId,
+            userId: params.userId,
+            success: isSuccess,
+            usage: completionResult?.usage,
+            latencyMs: completionResult?.latencyMs,
+            cost: completionResult?.cost ?? null,
+            costSource: completionResult?.costSource,
+            error: completionResult?.errorMessage || executionError?.message,
+            errorType: this.mapErrorType(completionResult?.errorType, executionError),
+            traceId: trace?.traceId,
+          })
+          .catch(() => undefined);
+        reconcileSpan?.end('ok');
+      }
+
+      trace?.complete({
+        status: completionResult?.success ? 'success' : 'error',
+        usage: completionResult?.usage,
+        cost: completionResult?.cost ?? null,
+        errorCode: completionResult?.errorType || (executionError ? 'EXECUTION_EXCEPTION' : undefined),
+        errorMessage: completionResult?.errorMessage || executionError?.message,
+        metadata: { streaming: true },
+      });
+    }
   }
 
   private mapErrorType(

@@ -6,6 +6,7 @@ export interface TraceSpan {
   id: string;
   parentSpanId?: string;
   name: string;
+  stage?: string;
   startTime: string;
   endTime: string;
   durationMs: number;
@@ -13,10 +14,31 @@ export interface TraceSpan {
   attributes: Record<string, unknown>;
 }
 
+export interface TraceEvaluationRecord {
+  id: string;
+  traceId: string;
+  evaluator: string;
+  judgeModel?: string | null;
+  score: number;
+  maxScore: number;
+  rubric: string;
+  reasoning?: string | null;
+  dimensions?: Record<string, number> | null;
+  createdAt: string;
+}
+
 export interface TraceRecord {
   id: string;
   name: string;
-  operation: 'playground.execute' | 'comparison.slot' | 'conversation.turn' | 'gateway.request';
+  operation:
+    | 'playground.execute'
+    | 'comparison.slot'
+    | 'conversation.turn'
+    | 'compaction.preview'
+    | 'gateway.request'
+    | 'batch.item';
+  feature?: string;
+  userAction?: string;
   status: 'success' | 'error' | 'rate_limited';
   startTime: string;
   endTime: string;
@@ -33,6 +55,7 @@ export interface TraceRecord {
   errorMessage: string | null;
   metadata: Record<string, unknown>;
   spans: TraceSpan[];
+  evaluations?: TraceEvaluationRecord[];
 }
 
 export interface ObservabilityStatus {
@@ -44,6 +67,90 @@ export interface ObservabilityStatus {
   totalTracesRecorded: number;
   privacyRedactionActive: boolean;
   supportedTracedOperations: string[];
+}
+
+export interface StageLatencyMetric {
+  stage: string;
+  count: number;
+  errorCount: number;
+  p50Ms: number;
+  p95Ms: number;
+  avgMs: number;
+  maxMs: number;
+}
+
+export interface FeatureTokenUsageMetric {
+  feature: string;
+  traceCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface SloStatus {
+  targets: {
+    p50LatencyMs: number;
+    p95LatencyMs: number;
+    availability: number;
+  };
+  observed: {
+    totalRequests: number;
+    availabilityDenominator: number;
+    successCount: number;
+    errorCount: number;
+    rateLimitedCount: number;
+    availability: number;
+    p50LatencyMs: number | null;
+    p95LatencyMs: number | null;
+    errorBudgetRemainingPct: number;
+  };
+  compliance: {
+    p50Met: boolean;
+    p95Met: boolean;
+    availabilityMet: boolean;
+    allMet: boolean;
+  };
+}
+
+export interface ObservabilityMetricsResponse {
+  totalTraces: number;
+  stageLatencies: StageLatencyMetric[];
+  featureUsage: FeatureTokenUsageMetric[];
+  sloStatus: SloStatus;
+  costAnomalyAlertCount: number;
+  sloAlertCount: number;
+}
+
+export interface CostAnomalyAlert {
+  id: string;
+  timestamp: string;
+  traceId: string;
+  feature: string;
+  model: string;
+  metric: 'tokens' | 'cost_usd';
+  observedValue: number;
+  baselineMean: number;
+  threshold: number;
+  severity: 'warning' | 'critical';
+  message: string;
+}
+
+export interface SloAlert {
+  id: string;
+  timestamp: string;
+  slo: 'latency_p50' | 'latency_p95' | 'availability';
+  severity: 'warning' | 'critical';
+  observedValue: number;
+  targetValue: number;
+  traceId: string;
+  runbook: string;
+  message: string;
+}
+
+export interface ObservabilityAlertsResponse {
+  costAnomalies: CostAnomalyAlert[];
+  sloAlerts: SloAlert[];
 }
 
 @Injectable({
@@ -75,6 +182,25 @@ export class ObservabilityService {
 
   getTrace(traceId: string): Observable<TraceRecord> {
     return this.http.get<TraceRecord>(`${this.baseUrl}/traces/${traceId}`);
+  }
+
+  getMetrics(): Observable<ObservabilityMetricsResponse> {
+    return this.http.get<ObservabilityMetricsResponse>(`${this.baseUrl}/metrics`);
+  }
+
+  getSlos(): Observable<SloStatus> {
+    return this.http.get<SloStatus>(`${this.baseUrl}/slos`);
+  }
+
+  getAlerts(): Observable<ObservabilityAlertsResponse> {
+    return this.http.get<ObservabilityAlertsResponse>(`${this.baseUrl}/alerts`);
+  }
+
+  evaluateTrace(
+    traceId: string,
+    payload: { score?: number; rubric?: string; reasoning?: string; prompt?: string; output?: string },
+  ): Observable<TraceEvaluationRecord> {
+    return this.http.post<TraceEvaluationRecord>(`${this.baseUrl}/traces/${traceId}/evaluate`, payload);
   }
 
   clearTraces(): Observable<{ success: boolean; message: string }> {

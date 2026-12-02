@@ -244,4 +244,36 @@ describe('ConversationService', () => {
     expect(resumeReq.request.method).toBe('POST');
     resumeReq.flush({ success: true, conversationId: 'c-1', message: 'Resumed' });
   });
+
+  it('parses SSE delta and done events from sendMessageStream', (done) => {
+    const encoder = new TextEncoder();
+    const sseChunks = [
+      'event: meta\ndata: {"type":"meta","traceId":"tr-1","requestId":"req-1","model":"gpt-4o-mini","cacheHit":false}\n\n',
+      'event: delta\ndata: {"type":"delta","content":"Hello ","ttftMs":15}\n\n',
+      'event: delta\ndata: {"type":"delta","content":"SSE"}\n\n',
+      'event: done\ndata: {"type":"done","result":{"success":true,"content":"Hello SSE","latencyMs":40,"ttftMs":15}}\n\n',
+    ];
+    let i = 0;
+    spyOn(window, 'fetch').and.resolveTo({
+      ok: true,
+      body: {
+        getReader: () => ({
+          read: async () =>
+            i < sseChunks.length
+              ? { done: false, value: encoder.encode(sseChunks[i++]) }
+              : { done: true, value: undefined },
+        }),
+      },
+    } as unknown as Response);
+
+    const events: any[] = [];
+    service.sendMessageStream('c-1', 'Hi stream').subscribe({
+      next: (ev) => events.push(ev),
+      complete: () => {
+        expect(events.filter((e) => e.type === 'delta').map((e) => e.content)).toEqual(['Hello ', 'SSE']);
+        expect(events.find((e) => e.type === 'done')?.result.ttftMs).toBe(15);
+        done();
+      },
+    });
+  });
 });
