@@ -33,6 +33,7 @@
 15. [Observability](#observability)
 16. [Security](#security)
 17. [Documentation](#documentation)
+18. [License](#license)
 
 ---
 
@@ -703,3 +704,9 @@ See [`docs/observability.md`](docs/observability.md) for details.
 | Known limitations | [`docs/known-limitations.md`](docs/known-limitations.md) |
 | Design system | [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) |
 | Specifications | [`docs/specs`](docs/specs/README.md) |
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
