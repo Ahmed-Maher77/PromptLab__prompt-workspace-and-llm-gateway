@@ -61,6 +61,9 @@ jobs:
       - name: Web unit tests
         run: npm run test:web
 
+      - name: Benchmark logic tests
+        run: npm run test:benchmark
+
       - name: Build applications (API & Web)
         run: npm run build
 

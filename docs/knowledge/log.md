@@ -4,6 +4,13 @@ This log chronologically records architectural milestones, specification evoluti
 
 ---
 
+## 2026-12-02 — Provider Benchmark
+- **Scope:** Added a benchmark that compares models from several providers through the gateway and turns the results into a routing matrix and a monthly cost model.
+- **Artifacts Created:**
+  - `scripts/benchmark/` (runner, scoring/routing/cost logic, ten-task suite, tests) and `npm run benchmark` / `npm run test:benchmark`.
+  - `infra/litellm/benchmark.config.yaml`, a separate gateway config so benchmark-only models stay out of the app's model catalog.
+  - `docs/model-benchmark.md` describing the method, routing policy and how to run it; reports go to `docs/benchmark/results/`.
+
 ## 2026-10-27 — Specifications Folder
 - **Scope:** Replaced the root implementation plan with `docs/specs/`, which describes the product as built.
 - **Artifacts Created:**

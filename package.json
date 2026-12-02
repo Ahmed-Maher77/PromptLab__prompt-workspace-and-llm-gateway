@@ -26,6 +26,8 @@
     "lint": "npm --workspace=@promptlab/api run lint && npm --workspace=@promptlab/web run lint",
     "test:e2e": "playwright test -c e2e/playwright.config.ts",
     "test:flows": "node scripts/run-e2e-flows.mjs --all",
+    "test:benchmark": "node --test scripts/benchmark/*.test.mjs",
+    "benchmark": "node scripts/benchmark/run.mjs",
     "prisma:generate": "npm --workspace=@promptlab/api run prisma:generate",
     "prisma:push": "npm --workspace=@promptlab/api run prisma:push",
     "prisma:deploy": "npm --workspace=@promptlab/api run prisma:deploy",

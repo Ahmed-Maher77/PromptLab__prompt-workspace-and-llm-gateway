@@ -591,6 +591,8 @@ All routes are prefixed with `/api`. Errors use **RFC 9457** `application/proble
 | `npm run test:web` | Web unit tests (Karma, headless Chrome). |
 | `npm run test:e2e` | Playwright user journeys (needs a running stack). |
 | `npm run test:flows` | The same journeys with a structured JSON report and screenshots. |
+| `npm run test:benchmark` | Tests for the provider benchmark's scoring, routing and cost logic (no API keys needed). |
+| `npm run benchmark` | Runs the provider benchmark against a gateway (see [`docs/model-benchmark.md`](docs/model-benchmark.md)). |
 | `npm run build` | Production builds of API and web. |
 | `npm run audit` | Dependency audit with an allow-list that has expiry dates (`audit-ci.json`). |
 
@@ -649,6 +651,7 @@ See [`docs/observability.md`](docs/observability.md) for details.
 | Domain concepts | [`docs/knowledge/concepts`](docs/knowledge/concepts/index.md) |
 | System topology and data model | [`docs/knowledge/architecture`](docs/knowledge/architecture/index.md) |
 | Runbooks and troubleshooting | [`docs/knowledge/operations`](docs/knowledge/operations/index.md) |
+| Provider benchmark, routing matrix and cost model | [`docs/model-benchmark.md`](docs/model-benchmark.md) |
 | Demo script | [`docs/demo-script.md`](docs/demo-script.md) |
 | Known limitations | [`docs/known-limitations.md`](docs/known-limitations.md) |
 | Design system | [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) |

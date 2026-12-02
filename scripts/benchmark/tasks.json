@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "taskTypes": {
+    "classification": { "latencyBudgetMs": 1500, "monthlyVolume": 200000 },
+    "extraction": { "latencyBudgetMs": 3000, "monthlyVolume": 50000 },
+    "summarization": { "latencyBudgetMs": 5000, "monthlyVolume": 30000 },
+    "reasoning": { "latencyBudgetMs": 15000, "monthlyVolume": 10000 },
+    "code-review": { "latencyBudgetMs": 10000, "monthlyVolume": 5000 }
+  },
+  "tasks": [
+    {
+      "id": "cls-ticket-intent",
+      "type": "classification",
+      "system": "You label customer support tickets. Reply with exactly one label from: billing, technical, account, other. No other words.",
+      "user": "I was charged twice for my October subscription and need one of the payments refunded.",
+      "maxTokens": 5,
+      "check": { "kind": "exact", "expected": "billing" }
+    },
+    {
+      "id": "cls-review-sentiment",
+      "type": "classification",
+      "system": "Classify the sentiment of the review. Reply with exactly one word: positive, negative or neutral.",
+      "user": "The app works, but the latest update made every screen slower and the battery drains in a few hours.",
+      "maxTokens": 5,
+      "check": { "kind": "exact", "expected": "negative" }
+    },
+    {
+      "id": "ext-invoice",
+      "type": "extraction",
+      "system": "Extract fields from the invoice text. Reply with JSON only, no code fences, with keys: invoice_number (string), date (YYYY-MM-DD), total (number), currency (ISO 4217 code).",
+      "user": "INVOICE INV-2026-0412 issued on 14 March 2026 to Nile Logistics. Items: 3 x Router (1,200.00) and installation (450.50). Amount due: EGP 4,050.50.",
+      "maxTokens": 120,
+      "check": {
+        "kind": "json",
+        "expected": { "invoice_number": "INV-2026-0412", "date": "2026-03-14", "total": 4050.5, "currency": "EGP" }
+      }
+    },
+    {
+      "id": "ext-meeting",
+      "type": "extraction",
+      "system": "Extract the meeting details. Reply with JSON only, no code fences, with keys: day (weekday name), time (HH:MM, 24-hour), attendees (array of first names, sorted A-Z).",
+      "user": "Hi all - moving the design review to Thursday at 3:30 pm. Mona, Karim and Youssef please join; Sara is optional and will not attend.",
+      "maxTokens": 120,
+      "check": {
+        "kind": "json",
+        "expected": { "day": "Thursday", "time": "15:30", "attendees": ["Karim", "Mona", "Youssef"] }
+      }
+    },
+    {
+      "id": "sum-incident",
+      "type": "summarization",
+      "system": "Summarize the incident for an executive in at most 40 words. Include the cause, the impact and the fix.",
+      "user": "At 09:12 the payments API started returning 502 errors. The cause was an expired TLS certificate on the internal load balancer after an automated renewal job failed silently. About 1,800 checkout attempts failed over 47 minutes. On-call engineers renewed the certificate manually at 09:59 and added an alert that fires 14 days before any certificate expires.",
+      "maxTokens": 120,
+      "check": { "kind": "keywords", "all": ["certificate", "47"], "any": ["1,800", "1800"], "maxWords": 40 }
+    },
+    {
+      "id": "sum-release",
+      "type": "summarization",
+      "system": "Write a one-sentence summary (at most 30 words) of the release notes for end users.",
+      "user": "Version 3.2 adds dark mode on Android and iOS, lets users export reports as PDF, fixes a crash when uploading photos larger than 20 MB, and removes the legacy CSV importer, which was replaced by the new import wizard in 3.0.",
+      "maxTokens": 80,
+      "check": { "kind": "keywords", "all": ["dark mode", "PDF"], "maxWords": 30 }
+    },
+    {
+      "id": "rsn-pricing",
+      "type": "reasoning",
+      "system": "Solve the problem. Show brief working, then give the final answer on the last line as: ANSWER: <number>",
+      "user": "A team sends 12,000 requests a day. Each request uses 800 input tokens and 200 output tokens. Input costs $0.15 per million tokens and output costs $0.60 per million tokens. What is the cost in dollars for a 30-day month? Round to two decimals.",
+      "maxTokens": 400,
+      "check": { "kind": "number", "expected": 86.4, "tolerance": 0.01 }
+    },
+    {
+      "id": "rsn-schedule",
+      "type": "reasoning",
+      "system": "Solve the problem. Show brief working, then give the final answer on the last line as: ANSWER: <number>",
+      "user": "Three jobs run on one worker, one at a time. Job A takes 20 minutes, job B takes 35 minutes and job C takes 15 minutes. Job B can only start after job A finishes, and job C can start at any time. What is the smallest possible average completion time, in minutes, across the three jobs?",
+      "maxTokens": 500,
+      "check": { "kind": "number", "expected": 40, "tolerance": 0.01 }
+    },
+    {
+      "id": "code-sql-injection",
+      "type": "code-review",
+      "system": "You review code. Reply with the letter of the single most serious problem only: A, B, C or D.",
+      "user": "function findUser(db, name) {\n  return db.query(\"SELECT * FROM users WHERE name = '\" + name + \"'\");\n}\n\nA) The function is not async\nB) The query is open to SQL injection\nC) SELECT * returns too many columns\nD) The parameter name is too short",
+      "maxTokens": 5,
+      "check": { "kind": "choice", "expected": "B" }
+    },
+    {
+      "id": "code-off-by-one",
+      "type": "code-review",
+      "system": "You review code. Reply with the letter of the single most serious problem only: A, B, C or D.",
+      "user": "function lastN(items, n) {\n  const out = [];\n  for (let i = items.length - n; i <= items.length; i++) out.push(items[i]);\n  return out;\n}\n\nA) It should use map instead of a loop\nB) It mutates the input array\nC) The loop runs one step too far and pushes undefined\nD) It fails when n is a string",
+      "maxTokens": 5,
+      "check": { "kind": "choice", "expected": "C" }
+    }
+  ]
+}

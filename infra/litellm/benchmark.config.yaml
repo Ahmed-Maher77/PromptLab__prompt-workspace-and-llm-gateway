@@ -1,0 +1,52 @@
+# LiteLLM gateway configuration for the provider benchmark (scripts/benchmark).
+#
+# Kept separate from config.yaml on purpose: the application's model catalog reads
+# /model/info, so benchmark-only models must not appear in Prompt Studio or Compare.
+#
+# Run it on its own port next to the app gateway:
+#   LITELLM_MASTER_KEY=... litellm --config infra/litellm/benchmark.config.yaml --port 4001
+#
+# Any model whose provider key is not set simply fails during the run and is reported
+# as unavailable; the rest of the benchmark still completes. Model names change often:
+# edit this list to match what your accounts can reach.
+model_list:
+  # OpenAI
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-4o
+    litellm_params:
+      model: openai/gpt-4o
+      api_key: os.environ/OPENAI_API_KEY
+
+  # Anthropic
+  - model_name: claude-3-5-sonnet
+    litellm_params:
+      model: anthropic/claude-3-5-sonnet-20241022
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+  # Groq (fast hosted open-weight model)
+  - model_name: llama-3.1-8b-groq
+    litellm_params:
+      model: groq/llama-3.1-8b-instant
+      api_key: os.environ/GROQ_API_KEY
+
+  # Local open-weight model through Ollama (no API cost; needs `ollama pull gemma3:4b`)
+  - model_name: gemma3-4b-local
+    litellm_params:
+      model: ollama_chat/gemma3:4b
+      api_base: http://localhost:11434
+
+litellm_settings:
+  drop_params: true
+  request_timeout: 60
+  telemetry: false
+
+router_settings:
+  # The benchmark measures each model as it is: no retries, no fallbacks.
+  num_retries: 0
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  store_model_in_db: false
