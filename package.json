@@ -28,6 +28,7 @@
     "test:flows": "node scripts/run-e2e-flows.mjs --all",
     "test:benchmark": "node --test scripts/benchmark/*.test.mjs",
     "benchmark": "node scripts/benchmark/run.mjs",
+    "benchmark:sample": "node scripts/benchmark/simulate.mjs",
     "prisma:generate": "npm --workspace=@promptlab/api run prisma:generate",
     "prisma:push": "npm --workspace=@promptlab/api run prisma:push",
     "prisma:deploy": "npm --workspace=@promptlab/api run prisma:deploy",
@@ -51,6 +52,8 @@
   "overrides": {
     "body-parser": "^2.4.0",
     "multer": "^2.5.0",
-    "deepmerge-ts": "^8.0.2"
+    "deepmerge-ts": "^8.0.2",
+    "effect": "3.22.6",
+    "tar": "^8.0.5"
   }
 }
