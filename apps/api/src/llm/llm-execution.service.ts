@@ -1,19 +1,33 @@
-import { Injectable, Logger, ConflictException, HttpException, Optional } from '@nestjs/common';
+import { Injectable, Logger, HttpException, Optional } from '@nestjs/common';
 import { ProvidersService, CompletionResult } from '../providers/providers.service';
 import { ModelCatalogService } from '../providers/model-catalog.service';
 import { UsageService } from '../usage/usage.service';
-import { ObservabilityService, ActiveTraceContext } from '../observability/observability.service';
+import {
+  ObservabilityService,
+  ActiveTraceContext,
+  PreRecordedSpanInput,
+} from '../observability/observability.service';
+import { getTraceContext } from '../observability/trace-context';
 import { TokenCounterService } from '../tokens/token-counter.service';
 import { StoredLlmResponse } from '../usage/usage.types';
 import { conflict } from '../common/utils/conflict.util';
 import { toUsageOperation } from '../common/enums/usage.enums';
+import { SemanticCacheService } from './semantic-cache/semantic-cache.service';
+import { ModelRouterService, RoutingDecision } from './routing/model-router.service';
 
 export type LlmOperation =
   | 'playground.execute'
   | 'comparison.slot'
   | 'conversation.turn'
   | 'compaction.preview'
-  | 'gateway.request';
+  | 'gateway.request'
+  | 'batch.item';
+
+export interface ExecuteToolHandler {
+  name: string;
+  attributes?: Record<string, unknown>;
+  run: () => Promise<unknown> | unknown;
+}
 
 export interface ExecuteLlmParams {
   userId: string;
@@ -28,6 +42,18 @@ export interface ExecuteLlmParams {
   conversationId?: string;
   metadata?: Record<string, unknown>;
   name?: string;
+  feature?: string;
+  tenantId?: string;
+  serviceName?: string;
+  serviceKeyId?: string;
+  useSemanticCache?: boolean;
+  semanticCacheThreshold?: number;
+  autoRoute?: boolean;
+  taskTypeHint?: string;
+  fallbackDeployments?: string[];
+  preSpans?: PreRecordedSpanInput[];
+  toolHandlers?: ExecuteToolHandler[];
+  onAfterCompletion?: (result: CompletionResult, trace?: ActiveTraceContext) => void;
 }
 
 export interface LlmExecutionResult extends CompletionResult {
@@ -36,6 +62,9 @@ export interface LlmExecutionResult extends CompletionResult {
   traceId?: string;
   requestId: string;
   isReplay?: boolean;
+  cacheHit?: boolean;
+  cacheSimilarity?: number;
+  routingDecision?: RoutingDecision;
 }
 
 @Injectable()
@@ -48,47 +77,167 @@ export class LlmExecutionService {
     private readonly providersService: ProvidersService,
     private readonly modelCatalog: ModelCatalogService,
     @Optional() private readonly tokenCounter?: TokenCounterService,
+    @Optional() private readonly semanticCache?: SemanticCacheService,
+    @Optional() private readonly modelRouter?: ModelRouterService,
   ) {}
+
+  /**
+   * Executes multiple independent LLM calls concurrently via Promise.all.
+   */
+  async executeMany(calls: ExecuteLlmParams[]): Promise<LlmExecutionResult[]> {
+    return Promise.all(calls.map((c) => this.execute(c)));
+  }
+
+  /**
+   * Executes multiple independent LLM calls concurrently via Promise.allSettled.
+   */
+  async executeManySettled(
+    calls: ExecuteLlmParams[],
+  ): Promise<PromiseSettledResult<LlmExecutionResult>[]> {
+    return Promise.allSettled(calls.map((c) => this.execute(c)));
+  }
 
   /**
    * Centralized execution pipeline for all LLM gateway calls.
    * Executes in strict order:
-   * 1. Start distributed trace / spans
-   * 2. Reserve estimated quota via claim-first (only creator may call provider)
-   * 3. Call the provider inside try / finally
-   * 4. In finally: guaranteed usage reconciliation with responseBody, cost calculation,
-   *    span closure, and trace completion.
+   * 1. Start distributed trace / spans (preserving ambient traceId & recording pre-spans)
+   * 2. Optional complexity routing (when autoRoute is enabled)
+   * 3. Optional semantic cache lookup (before reserving/charging quota)
+   * 4. Reserve estimated quota via claim-first (only creator may call provider)
+   * 5. Optional pre-call tool handlers (each traced with a tool.call span)
+   * 6. Call the provider inside try / finally (with same-model deployment fallback)
+   * 7. In finally: guaranteed usage reconciliation, semantic cache store, span closure, trace completion.
    */
   async execute(params: ExecuteLlmParams): Promise<LlmExecutionResult> {
-    const provider = params.provider || 'gateway';
+    const ambient = getTraceContext();
+    const tenantId = params.tenantId ?? ambient?.tenantId;
+    const serviceName = params.serviceName ?? ambient?.serviceName;
+    const serviceKeyId = params.serviceKeyId ?? ambient?.serviceKeyId;
+    let effectiveModel = params.model;
+    let effectiveProvider = params.provider || 'gateway';
+    let routingDecision: RoutingDecision | undefined;
+
     const requestId =
       params.idempotencyKey ||
       `req-${params.operation.replace('.', '-')}-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
-    const traceName = params.name || `${params.operation} (${params.model})`;
-
-    // Calculate prompt input token estimate across all messages using model-aware TokenCounterService
-    const inputEstimate = this.tokenCounter
-      ? this.tokenCounter.countMessages(params.messages, params.model, provider).tokens
-      : params.messages.reduce((sum, m) => {
-          const content = m.content || '';
-          const tokens = this.providersService.estimateTokens(content, params.model, provider);
-          return sum + (tokens || 1);
-        }, 0);
-    const estimatedTokens = Math.max(1, inputEstimate + (params.maxTokens || 1024));
+    const traceName = params.name || `${params.operation} (${effectiveModel})`;
 
     // 1. Initialize observability trace
     const trace: ActiveTraceContext | undefined = this.observabilityService.startTrace({
       name: traceName,
       operation: params.operation,
-      model: params.model,
-      provider,
+      feature: params.feature,
+      model: effectiveModel,
+      provider: effectiveProvider,
       userId: params.userId,
       metadata: {
         requestId,
         conversationId: params.conversationId,
+        ...(tenantId ? { tenantId } : {}),
+        ...(serviceName ? { serviceName } : {}),
         ...(params.metadata || {}),
       },
     });
+
+    if (params.preSpans && trace?.recordPreSpan) {
+      for (const pre of params.preSpans) {
+        trace.recordPreSpan(pre);
+      }
+    }
+
+    // 2. Optional cost-aware complexity routing
+    if (params.autoRoute && this.modelRouter) {
+      const routeSpan = trace?.startSpan('router.classify', {
+        'span.stage': 'routing',
+        requestedModel: params.model,
+      });
+      try {
+        routingDecision = await this.modelRouter.selectModel({
+          messages: params.messages,
+          preferredModel: params.model,
+          taskTypeHint: params.taskTypeHint,
+        });
+        effectiveModel = routingDecision.selectedModel;
+        effectiveProvider = routingDecision.provider || effectiveProvider;
+        routeSpan?.end('ok', {
+          tier: routingDecision.tier,
+          selectedModel: effectiveModel,
+          score: routingDecision.score,
+        });
+      } catch (routeErr) {
+        routeSpan?.end('error', {
+          error: routeErr instanceof Error ? routeErr.message : String(routeErr),
+        });
+      }
+    }
+
+    // 3. Optional semantic cache lookup (only on fresh non-replayed calls)
+    const cacheEnabled = this.semanticCache?.isEnabled(params.useSemanticCache) ?? false;
+    const partitionKey =
+      cacheEnabled && this.semanticCache
+        ? this.semanticCache.buildPartitionKey({
+            userId: params.userId,
+            tenantId,
+            model: effectiveModel,
+            temperature: params.temperature,
+            responseFormat: params.responseFormat,
+          })
+        : undefined;
+
+    if (cacheEnabled && this.semanticCache && partitionKey) {
+      const cacheSpan = trace?.startSpan('semantic_cache.lookup', {
+        'span.stage': 'semantic_cache',
+        model: effectiveModel,
+      });
+      const lookup = await this.semanticCache.lookup({
+        partitionKey,
+        messages: params.messages,
+        threshold: params.semanticCacheThreshold,
+      });
+      cacheSpan?.end('ok', {
+        cacheHit: lookup.hit,
+        similarity: lookup.similarity,
+        embedder: lookup.embedder,
+      });
+
+      if (lookup.hit && lookup.entry) {
+        trace?.complete({
+          status: 'success',
+          usage: lookup.entry.usage,
+          cost: 0,
+          metadata: {
+            cacheHit: true,
+            cacheSimilarity: lookup.similarity,
+            ...(routingDecision ? { routingDecision } : {}),
+          },
+        });
+        return {
+          success: true,
+          model: lookup.entry.model || effectiveModel,
+          content: lookup.entry.content,
+          latencyMs: 1,
+          usage: lookup.entry.usage,
+          cost: 0,
+          costSource: lookup.entry.costSource,
+          traceId: trace?.traceId,
+          requestId,
+          isReplay: false,
+          cacheHit: true,
+          cacheSimilarity: lookup.similarity,
+          ...(routingDecision ? { routingDecision } : {}),
+        };
+      }
+    }
+
+    // Calculate prompt input token estimate across all messages using model-aware TokenCounterService
+    const inputEstimate = this.tokenCounter
+      ? this.tokenCounter.countMessages(params.messages, effectiveModel, effectiveProvider).tokens
+      : params.messages.reduce((sum, m) => {
+          const content = m.content || '';
+          const tokens = this.providersService.estimateTokens(content, effectiveModel, effectiveProvider);
+          return sum + (tokens || 1);
+        }, 0);
+    const estimatedTokens = Math.max(1, inputEstimate + (params.maxTokens || 1024));
 
     let reserved = false;
     let isReplay = false;
@@ -105,15 +254,20 @@ export class LlmExecutionService {
     });
 
     try {
-      // 2. Reserve quota before dispatching (claim-first)
+      // 4. Reserve quota before dispatching (claim-first)
       const reservation = await this.usageService.reserveUsage({
         requestId,
         userId: params.userId,
-        model: params.model,
-        provider,
+        model: effectiveModel,
+        provider: effectiveProvider,
         estimatedTokens,
         conversationId: params.conversationId,
         operation: toUsageOperation(params.operation),
+        tenantId,
+        feature: params.feature,
+        serviceName,
+        serviceKeyId,
+        traceId: trace?.traceId,
       });
 
       // If this call did not create the record, handle replay / in-progress
@@ -168,14 +322,34 @@ export class LlmExecutionService {
       reserved = true;
       reserveSpan?.end('ok');
 
-      // 3. Dispatch to LLM provider
-      llmSpan = trace?.startSpan('litellm.chat_completion', { model: params.model });
+      // 5. Optional tool handlers traced as tool.call spans
+      if (params.toolHandlers && params.toolHandlers.length > 0) {
+        for (const handler of params.toolHandlers) {
+          const toolSpan = trace?.startToolCallSpan
+            ? trace.startToolCallSpan(handler.name, handler.attributes)
+            : trace?.startSpan('tool.call', { 'tool.name': handler.name, ...(handler.attributes || {}) });
+          try {
+            await handler.run();
+            toolSpan?.end('ok');
+          } catch (toolErr) {
+            toolSpan?.end('error', {
+              error: toolErr instanceof Error ? toolErr.message : String(toolErr),
+            });
+            throw toolErr;
+          }
+        }
+      }
+
+      // 6. Dispatch to LLM provider
+      llmSpan = trace?.startSpan('litellm.chat_completion', { model: effectiveModel });
       completionResult = await this.providersService.executeChatCompletion({
-        model: params.model,
+        model: effectiveModel,
+        provider: effectiveProvider,
         messages: params.messages,
         temperature: params.temperature,
         maxTokens: params.maxTokens,
         ...(params.responseFormat ? { responseFormat: params.responseFormat } : {}),
+        ...(params.fallbackDeployments ? { fallbackDeployments: params.fallbackDeployments } : {}),
         traceId: trace?.traceId,
         spanId: llmSpan?.id,
         requestId,
@@ -184,7 +358,18 @@ export class LlmExecutionService {
       llmSpan?.end(completionResult.success ? 'ok' : 'error', {
         latencyMs: completionResult.latencyMs,
         errorCode: completionResult.errorType,
+        ...(completionResult.fallback?.used
+          ? {
+              fallbackUsed: true,
+              activeDeployment: completionResult.fallback.activeDeployment,
+              attempts: completionResult.fallback.attempts,
+            }
+          : {}),
       });
+
+      if (params.onAfterCompletion && completionResult) {
+        params.onAfterCompletion(completionResult, trace);
+      }
     } catch (err: any) {
       executionError = err;
       if (!reserved) {
@@ -194,13 +379,13 @@ export class LlmExecutionService {
       }
       throw err;
     } finally {
-      // 4. Resolve cost: prefer provider-reported cost, otherwise calculate from catalog
+      // 7. Resolve cost: prefer provider-reported cost, otherwise calculate from catalog
       if (completionResult?.cost !== undefined && completionResult?.cost !== null) {
         calculatedCost = completionResult.cost;
         costSource = completionResult.costSource || 'catalog-estimate';
       } else if (completionResult?.usage) {
         const est = await this.modelCatalog.calculateCost(
-          params.model,
+          effectiveModel,
           completionResult.usage.promptTokens || 0,
           completionResult.usage.completionTokens || 0,
         );
@@ -208,7 +393,36 @@ export class LlmExecutionService {
         costSource = est.costSource;
       }
 
-      // 5. Guaranteed usage reconciliation whenever a quota reservation was established
+      // Store successful completion in semantic cache when enabled
+      if (
+        cacheEnabled &&
+        this.semanticCache &&
+        partitionKey &&
+        !isReplay &&
+        completionResult?.success &&
+        completionResult.content !== undefined
+      ) {
+        await this.semanticCache
+          .storeResponse({
+            partitionKey,
+            messages: params.messages,
+            value: {
+              content: completionResult.content,
+              model: completionResult.model || effectiveModel,
+              usage: completionResult.usage ?? {
+                promptTokens: inputEstimate,
+                completionTokens: 0,
+                totalTokens: inputEstimate,
+                source: 'estimated',
+              },
+              cost: calculatedCost,
+              costSource,
+            },
+          })
+          .catch(() => undefined);
+      }
+
+      // 8. Guaranteed usage reconciliation whenever a quota reservation was established
       if (reserved) {
         const reconcileSpan = trace?.startSpan('quota.reconcile', { requestId });
         try {
@@ -222,7 +436,7 @@ export class LlmExecutionService {
           const responseBody = isSuccess
             ? {
                 success: true,
-                model: completionResult?.model || params.model,
+                model: completionResult?.model || effectiveModel,
                 content: completionResult?.content || '',
                 latencyMs: completionResult?.latencyMs || 0,
                 usage: completionResult?.usage,
@@ -234,7 +448,7 @@ export class LlmExecutionService {
               }
             : {
                 success: false,
-                model: params.model,
+                model: effectiveModel,
                 latencyMs: completionResult?.latencyMs || 0,
                 error: errorMsg,
                 errorType: typedError,
@@ -253,6 +467,9 @@ export class LlmExecutionService {
             costSource,
             error: errorMsg,
             errorType: typedError,
+            traceId: trace?.traceId,
+            fallbackUsed: completionResult?.fallback?.used,
+            deploymentId: completionResult?.fallback?.activeDeployment,
             responseBody,
           });
           reconcileSpan?.end('ok');
@@ -300,6 +517,8 @@ export class LlmExecutionService {
           ...(isReplay ? { replayed: true } : {}),
           ...(costSource ? { costSource } : {}),
           ...(completionResult?.upstreamStatus ? { upstreamStatus: completionResult.upstreamStatus } : {}),
+          ...(completionResult?.fallback ? { fallback: completionResult.fallback } : {}),
+          ...(routingDecision ? { routingDecision } : {}),
         },
       });
     }
@@ -311,6 +530,8 @@ export class LlmExecutionService {
       traceId: trace?.traceId,
       requestId,
       isReplay: false,
+      cacheHit: false,
+      ...(routingDecision ? { routingDecision } : {}),
     };
 
     return finalResult;

@@ -34,6 +34,7 @@ import {
   CompactionFallbackReason,
   parseCompactionOutput,
 } from './compaction-summary';
+import { compressPromptMessages } from './prompt-compressor';
 
 @Injectable()
 export class ConversationsService {
@@ -353,7 +354,9 @@ export class ConversationsService {
       throw new BadRequestException('Message content cannot be empty.');
     }
 
+    const retrievalStart = new Date();
     const conv = await this.loadContextState(id, userId);
+    const retrievalEnd = new Date();
 
     // 1. Build assembled context payload including proposed current input via shared assembly
     const policy = await this.modelCatalog.getModelContextPolicy(conv.model);
@@ -368,15 +371,55 @@ export class ConversationsService {
       throw conflict('CONTEXT_BUDGET_EXCEEDED');
     }
 
-    const messagesPayload = inspection.assembledMessages.map((m) => ({
+    let messagesPayload = inspection.assembledMessages.map((m) => ({
       role: m.role,
       content: m.content,
     }));
+
+    const preSpans = [
+      {
+        name: 'retrieval.context',
+        stage: 'retrieval',
+        startTime: retrievalStart,
+        endTime: retrievalEnd,
+        status: 'ok' as const,
+        attributes: {
+          conversationId: conv.id,
+          messageCount: conv.messages.length,
+          hasActiveCheckpoint: Boolean(conv.activeCheckpoint),
+        },
+      },
+    ];
+
+    if (dto.compressPrompt) {
+      const compressStart = new Date();
+      const compressed = compressPromptMessages(messagesPayload, {
+        level: dto.compressionLevel ?? 'moderate',
+        targetMaxTokens: inspection.inputBudget,
+        tokenCounter: counter,
+      });
+      const compressEnd = new Date();
+      messagesPayload = compressed.messages;
+      preSpans.push({
+        name: 'compaction.compress',
+        stage: 'compaction',
+        startTime: compressStart,
+        endTime: compressEnd,
+        status: 'ok' as const,
+        attributes: {
+          originalTokens: compressed.originalTokens,
+          compressedTokens: compressed.compressedTokens,
+          tokensSaved: compressed.tokensSaved,
+          compressionRatio: compressed.compressionRatio,
+        } as any,
+      });
+    }
 
     // 2. Dispatch to model gateway via centralized LlmExecutionService
     const execution = await this.llmExecutionService.execute({
       userId: conv.ownerId,
       operation: 'conversation.turn',
+      feature: 'conversations',
       model: conv.model,
       provider: conv.provider,
       name: `Conversation Turn (${conv.model})`,
@@ -385,6 +428,8 @@ export class ConversationsService {
       temperature: 0.7,
       maxTokens: 1024,
       idempotencyKey,
+      useSemanticCache: dto.useSemanticCache,
+      preSpans,
     });
 
     // 3. Handle Replay:
@@ -607,7 +652,9 @@ export class ConversationsService {
     userId: string,
     idempotencyKey?: string,
   ) {
+    const retrievalStart = new Date();
     const conv = await this.findOne(id, userId);
+    const retrievalEnd = new Date();
     const nonSystemMessages = conv.messages.filter(
       (m) =>
         !(m.role === 'system' && m.sequenceNumber === 1) &&
@@ -664,6 +711,7 @@ export class ConversationsService {
     const llmResult = await this.llmExecutionService.execute({
       userId: conv.ownerId,
       operation: 'compaction.preview',
+      feature: 'context_compaction',
       model: conv.model,
       provider: conv.provider,
       name: `Compaction Summarization (${conv.model})`,
@@ -674,6 +722,24 @@ export class ConversationsService {
       responseFormat: { type: 'json_object' },
       metadata: { targetSeq },
       idempotencyKey,
+      preSpans: [
+        {
+          name: 'retrieval.context',
+          stage: 'retrieval',
+          startTime: retrievalStart,
+          endTime: retrievalEnd,
+          status: 'ok',
+          attributes: { conversationId: conv.id, messageCount: conv.messages.length },
+        },
+        {
+          name: 'compaction.prepare',
+          stage: 'compaction',
+          startTime: retrievalEnd,
+          endTime: new Date(),
+          status: 'ok',
+          attributes: { messagesToCompact: messagesToCompact.length, estimatedTokensBefore },
+        },
+      ],
     });
 
     let compaction = llmResult.success ? parseCompactionOutput(llmResult.content) : null;
@@ -830,11 +896,42 @@ export class ConversationsService {
   }
 
   /**
+   * Previews prompt compression over assembled conversation context before sending to the gateway.
+   */
+  async previewPromptCompression(
+    id: string,
+    userId: string,
+    proposedInput?: string,
+    level: 'light' | 'moderate' | 'aggressive' = 'moderate',
+  ) {
+    const conv = await this.loadContextState(id, userId);
+    const policy = await this.modelCatalog.getModelContextPolicy(conv.model);
+    const counter = this.tokenCounter.createCounter(conv.model, conv.provider);
+    const inspection = assembleConversationContext(conv, proposedInput?.trim(), policy, counter);
+    const messagesPayload = inspection.assembledMessages.map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+    const compressed = compressPromptMessages(messagesPayload, {
+      level,
+      targetMaxTokens: inspection.inputBudget,
+      tokenCounter: counter,
+    });
+    return {
+      conversationId: conv.id,
+      level,
+      ...compressed,
+    };
+  }
+
+  /**
    * Resumes conversation from a selected checkpoint.
    * Confirms active checkpoint, persists activeCheckpointId, and provides context inspection.
    */
   async resume(id: string, checkpointId: string | undefined, userId: string) {
+    const retrievalStart = new Date();
     const conv = await this.findOne(id, userId);
+    const retrievalEnd = new Date();
 
     let targetCheckpoint = conv.activeCheckpoint;
     let targetCheckpointId: string | null = null;

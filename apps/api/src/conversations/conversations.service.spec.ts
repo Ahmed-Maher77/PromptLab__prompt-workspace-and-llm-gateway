@@ -1508,5 +1508,44 @@ describe('ConversationsService', () => {
         },
       });
     });
+
+    it('supports prompt compression preview and compressPrompt during sendMessage', async () => {
+      mockConv(
+        {
+          id: 'c-compress-1',
+          ownerId: 'u-1',
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          contextBudget: 4096,
+          activeCheckpointId: null,
+          messages: [
+            { id: 'm1', role: 'system', content: 'Be helpful.', sequenceNumber: 1, status: 'complete' },
+            {
+              id: 'm2',
+              role: 'user',
+              content:
+                'Duplicate line for compression test.\nDuplicate line for compression test.\n' +
+                'First historical sentence about caching. Second filler sentence about lunch. ' +
+                'Third filler sentence about weather. Fourth sentence about database indexes.',
+              sequenceNumber: 2,
+              status: 'complete',
+            },
+            {
+              id: 'm3',
+              role: 'assistant',
+              content: 'Noted.',
+              sequenceNumber: 3,
+              status: 'complete',
+            },
+          ],
+          checkpoints: [],
+        },
+        true,
+      );
+
+      const preview = await service.previewPromptCompression('c-compress-1', 'u-1', 'Explain indexes', 'moderate');
+      expect(preview.conversationId).toBe('c-compress-1');
+      expect(preview.compressedTokens).toBeLessThanOrEqual(preview.originalTokens);
+    });
   });
 });

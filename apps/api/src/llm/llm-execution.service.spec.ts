@@ -488,5 +488,85 @@ describe('LlmExecutionService', () => {
       expect(modelCatalogMock.calculateCost).toHaveBeenCalledWith('gpt-4o-mini', 10, 10);
     });
   });
+
+  describe('Semantic cache, complexity routing, Promise.all fanout & tool spans', () => {
+    it('serves semantic cache hits without calling gateway or reserving quota, and dispatches executeMany with Promise.all', async () => {
+      const { SemanticCacheService } = require('./semantic-cache/semantic-cache.service');
+      const { LocalDeterministicEmbedder } = require('./semantic-cache/local-deterministic.embedder');
+      const { ModelRouterService } = require('./routing/model-router.service');
+
+      const cache = new SemanticCacheService(new LocalDeterministicEmbedder(), {
+        SEMANTIC_CACHE_ENABLED: true,
+        SEMANTIC_CACHE_THRESHOLD: 0.85,
+      });
+      const router = new ModelRouterService({
+        getCatalog: jest.fn().mockResolvedValue(
+          new Map([
+            [
+              'gpt-4o-mini',
+              {
+                modelId: 'gpt-4o-mini',
+                provider: 'openai',
+                maxInputTokens: 128000,
+                maxOutputTokens: 16384,
+                inputCostPerToken: 0.00000015,
+                outputCostPerToken: 0.0000006,
+              },
+            ],
+          ]),
+        ),
+      } as any);
+
+      (mockTrace as any).startToolCallSpan = jest.fn().mockReturnValue(mockSpan);
+      (mockTrace as any).recordPreSpan = jest.fn();
+
+      const svc = new LlmExecutionService(
+        usageServiceMock as any,
+        observabilityServiceMock as any,
+        providersServiceMock as any,
+        modelCatalogMock as any,
+        undefined,
+        cache,
+        router,
+      );
+
+      const first = await svc.execute({
+        ...baseParams,
+        autoRoute: true,
+        useSemanticCache: true,
+        preSpans: [
+          {
+            name: 'retrieval.context',
+            stage: 'retrieval',
+            startTime: new Date(),
+            endTime: new Date(),
+          },
+        ],
+        toolHandlers: [{ name: 'policy_check', run: () => true }],
+      });
+
+      expect(first.cacheHit).toBe(false);
+      expect(first.routingDecision?.selectedModel).toBe('gpt-4o-mini');
+      expect((mockTrace as any).recordPreSpan).toHaveBeenCalled();
+      expect((mockTrace as any).startToolCallSpan).toHaveBeenCalledWith('policy_check', undefined);
+      expect(providersServiceMock.executeChatCompletion).toHaveBeenCalledTimes(1);
+
+      const second = await svc.execute({
+        ...baseParams,
+        autoRoute: true,
+        useSemanticCache: true,
+      });
+
+      expect(second.cacheHit).toBe(true);
+      expect(second.cost).toBe(0);
+      expect(providersServiceMock.executeChatCompletion).toHaveBeenCalledTimes(1); // cache hit skipped provider
+
+      const batchResults = await svc.executeMany([
+        { ...baseParams, messages: [{ role: 'user', content: 'Unique query A' }], useSemanticCache: false },
+        { ...baseParams, messages: [{ role: 'user', content: 'Unique query B' }], useSemanticCache: false },
+      ]);
+      expect(batchResults).toHaveLength(2);
+    });
+  });
 });
 

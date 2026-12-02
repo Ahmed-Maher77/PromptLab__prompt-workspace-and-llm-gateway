@@ -755,5 +755,47 @@ describe('ExperimentsService', () => {
       const invalidErrorsZero = await validate(invalidCritZero);
       expect(invalidErrorsZero.length).toBeGreaterThan(0);
     });
+
+    it('dispatches slot A and slot B concurrently (Promise.allSettled) rather than sequentially', async () => {
+      mockProviders.executeChatCompletion.mockImplementation(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(
+              () =>
+                resolve({
+                  success: true,
+                  model: 'gpt-4o-mini',
+                  content: 'ok',
+                  latencyMs: 60,
+                  usage: { promptTokens: 5, completionTokens: 2, totalTokens: 7, source: 'provider-reported' },
+                }),
+              60,
+            ),
+          ),
+      );
+      mockPrisma.experiment.create.mockResolvedValue({
+        id: 'exp-par',
+        name: 'Parallel check',
+        createdAt: new Date(),
+        runs: [],
+      });
+
+      const started = Date.now();
+      const res = await service.runComparison(
+        {
+          name: 'Parallel check',
+          commonInput: { topic: 'latency' },
+          slotA: { provider: 'openai', model: 'gpt-4o-mini', templateBody: 'A: {{topic}}' },
+          slotB: { provider: 'openai', model: 'gpt-4o-mini', templateBody: 'B: {{topic}}' },
+        },
+        'dev-user-001',
+      );
+      const elapsed = Date.now() - started;
+
+      expect(res.slotA.status).toBe('completed');
+      expect(res.slotB.status).toBe('completed');
+      // Sequential would take >= 120ms; concurrent takes ~60-90ms
+      expect(elapsed).toBeLessThan(115);
+    });
   });
 });

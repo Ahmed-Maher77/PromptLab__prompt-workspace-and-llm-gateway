@@ -5,6 +5,9 @@ export interface RequestTraceContext {
   requestId: string;
   parentSpanId?: string;
   userAction?: string;
+  tenantId?: string;
+  serviceName?: string;
+  serviceKeyId?: string;
 }
 
 const traceStorage = new AsyncLocalStorage<RequestTraceContext>();

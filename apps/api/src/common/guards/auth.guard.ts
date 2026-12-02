@@ -20,6 +20,7 @@ import {
 } from '../config/env.validation';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ApiKeysService } from '../../api-keys/api-keys.service';
+import { getTraceContext } from '../../observability/trace-context';
 
 /**
  * Production-grade, secure-by-default authentication guard.
@@ -111,6 +112,12 @@ export class AuthGuard implements CanActivate {
     }
 
     request.user = user;
+    const traceCtx = getTraceContext();
+    if (traceCtx) {
+      if (user.tenantId) traceCtx.tenantId = user.tenantId;
+      if (user.serviceName) traceCtx.serviceName = user.serviceName;
+      if (user.serviceKeyId) traceCtx.serviceKeyId = user.serviceKeyId;
+    }
     await this.ensureUserPersisted(user);
     return true;
   }

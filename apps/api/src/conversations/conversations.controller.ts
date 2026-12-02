@@ -88,6 +88,17 @@ export class ConversationsController {
     return this.conversationsService.previewCompaction(id, dto, userId, idempotencyKey);
   }
 
+  @Post(':id/compress/preview')
+  @HttpCode(HttpStatus.OK)
+  async previewPromptCompression(
+    @Param('id') id: string,
+    @CurrentUser('id') userId: string,
+    @Body('proposedInput') proposedInput?: string,
+    @Body('level') level?: 'light' | 'moderate' | 'aggressive',
+  ) {
+    return this.conversationsService.previewPromptCompression(id, userId, proposedInput, level);
+  }
+
   @Post(':id/compact/apply')
   async applyCompaction(
     @Param('id') id: string,
