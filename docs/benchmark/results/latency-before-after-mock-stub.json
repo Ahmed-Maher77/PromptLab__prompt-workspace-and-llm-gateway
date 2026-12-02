@@ -1,0 +1,78 @@
+{
+  "meta": {
+    "measuredAgainst": "local mock gateway (scripts/benchmark/simulate.mjs)",
+    "simulated": true,
+    "stubModelBanner": "Generated with a deterministic stub model — not real model quality",
+    "latencyScale": 0.25,
+    "generatedAt": "2026-12-02T15:00:49.816Z"
+  },
+  "scenarios": [
+    {
+      "name": "Comparison runs (Sequential vs Promise.all)",
+      "before": {
+        "samples": 8,
+        "p50Ms": 840,
+        "p95Ms": 1004,
+        "meanMs": 850
+      },
+      "after": {
+        "samples": 8,
+        "p50Ms": 556,
+        "p95Ms": 636,
+        "meanMs": 566
+      }
+    },
+    {
+      "name": "Semantic cache (Uncached vs Cosine >= 0.88)",
+      "before": {
+        "samples": 15,
+        "p50Ms": 211,
+        "p95Ms": 280,
+        "meanMs": 211
+      },
+      "after": {
+        "samples": 15,
+        "p50Ms": 1,
+        "p95Ms": 211,
+        "meanMs": 65
+      },
+      "extra": {
+        "queries": 15,
+        "cacheHits": 10
+      }
+    },
+    {
+      "name": "Prefix assembly (Dynamic-first vs Stable-prefix)",
+      "before": {
+        "samples": 8,
+        "p50Ms": 252,
+        "p95Ms": 395,
+        "meanMs": 264
+      },
+      "after": {
+        "samples": 8,
+        "p50Ms": 185,
+        "p95Ms": 236,
+        "meanMs": 196
+      },
+      "extra": {
+        "prefixCachedTokensTotal": 882
+      }
+    },
+    {
+      "name": "Response delivery (Full JSON wait vs SSE TTFT)",
+      "before": {
+        "samples": 8,
+        "p50Ms": 469,
+        "p95Ms": 748,
+        "meanMs": 530
+      },
+      "after": {
+        "samples": 8,
+        "p50Ms": 109,
+        "p95Ms": 209,
+        "meanMs": 134
+      }
+    }
+  ]
+}

@@ -70,9 +70,11 @@ function unit(s) {
   return ((h >>> 0) % 10000) / 10000;
 }
 
-function startSimGateway() {
+export function startSimGateway(options = {}) {
   const calls = new Map();
+  const seenPrefixes = new Set();
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const latencyScale = typeof options.latencyScale === 'number' ? options.latencyScale : 1;
   const server = createServer(async (req, res) => {
     if (req.headers.authorization !== `Bearer ${KEY}`) return res.writeHead(401).end();
     if (req.url === '/v1/models') {
@@ -85,29 +87,78 @@ function startSimGateway() {
     }
     let body = '';
     for await (const chunk of req) body += chunk;
-    const { model, messages } = JSON.parse(body);
-    const p = PROFILES[model];
-    const task = suite.tasks.find((t) => t.user === messages[1].content);
+    const { model, messages, stream } = JSON.parse(body);
+    const p = PROFILES[model] ?? PROFILES['sim-small'];
+    const userMsg = [...(messages ?? [])].reverse().find((m) => m.role === 'user')?.content ?? '';
+    const task = suite.tasks.find((t) => t.user === userMsg) ?? suite.tasks[0];
     const key = `${model}|${task.id}`;
     const n = (calls.get(key) ?? 0) + 1;
     calls.set(key, n);
 
+    const systemMsg = messages?.find((m) => m.role === 'system')?.content ?? '';
+    const prefixKey = `${model}|${systemMsg}`;
+    const prefixHit = systemMsg.length >= 120 && seenPrefixes.has(prefixKey);
+    if (systemMsg.length >= 120) seenPrefixes.add(prefixKey);
+
     const correct = unit(`${key}|${n}|ok`) < p.accuracy[task.type];
-    await sleep(p.latencyMs[0] + unit(`${key}|${n}|lat`) * p.latencyMs[1]);
+    const baseDelay = (p.latencyMs[0] + unit(`${key}|${n}|lat`) * p.latencyMs[1]) * latencyScale;
+    const effectiveDelay = prefixHit ? baseDelay * 0.72 : baseDelay;
 
     const inTokens = Math.round(messages.reduce((s, m) => s + m.content.length, 0) / 4);
+    const cachedTokens = prefixHit ? Math.round(systemMsg.length / 4) : 0;
     const outTokens = p.outTokens;
     const cost = inTokens * p.price.in + outTokens * p.price.out;
+    const reply = correct ? answerFor(task) : 'I am not sure.';
+
+    if (stream) {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        'x-litellm-response-cost': String(cost),
+      });
+      const words = reply.split(' ');
+      // TTFT occurs quickly (~15% of total generation latency)
+      await sleep(Math.max(5, effectiveDelay * 0.15));
+      for (let i = 0; i < words.length; i++) {
+        const piece = i === 0 ? words[i] : ` ${words[i]}`;
+        res.write(`data: ${JSON.stringify({ model, choices: [{ delta: { content: piece } }] })}\n\n`);
+        if (i < words.length - 1) {
+          await sleep(Math.max(2, (effectiveDelay * 0.85) / Math.max(1, words.length - 1)));
+        }
+      }
+      res.write(
+        `data: ${JSON.stringify({
+          model,
+          choices: [],
+          usage: {
+            prompt_tokens: inTokens,
+            completion_tokens: outTokens,
+            total_tokens: inTokens + outTokens,
+            prompt_tokens_details: { cached_tokens: cachedTokens },
+          },
+        })}\n\n`,
+      );
+      res.end('data: [DONE]\n\n');
+      return;
+    }
+
+    await sleep(effectiveDelay);
     res.writeHead(200, { 'content-type': 'application/json', 'x-litellm-response-cost': String(cost) });
     res.end(
       JSON.stringify({
-        choices: [{ message: { content: correct ? answerFor(task) : 'I am not sure.' } }],
-        usage: { prompt_tokens: inTokens, completion_tokens: outTokens },
+        choices: [{ message: { content: reply } }],
+        usage: {
+          prompt_tokens: inTokens,
+          completion_tokens: outTokens,
+          prompt_tokens_details: { cached_tokens: cachedTokens },
+        },
       }),
     );
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
 }
+
+export { KEY };
 
 const BANNER = [
   '> **SAMPLE — SIMULATED DATA.** Every number in this report comes from a local fake gateway',

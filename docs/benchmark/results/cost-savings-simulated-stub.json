@@ -1,0 +1,40 @@
+{
+  "meta": {
+    "simulated": true,
+    "stubModelBanner": "Generated with a deterministic stub model — not real model quality",
+    "generatedAt": "2026-12-02T15:00:21.342Z",
+    "sourceBenchmark": "docs/benchmark/results/SAMPLE-simulated.json"
+  },
+  "baselineStrategies": {
+    "allOnSimLargeUsd": 851.18,
+    "allOnSimLargePassRate": 1,
+    "allOnSimMediumUsd": 35.66,
+    "allOnSimMediumPassRate": 0.9,
+    "routedMatrixUsd": 50.78,
+    "routedMatrixPassRate": 1
+  },
+  "routingSavings": {
+    "savingsVsAllLargeUsd": 800.4,
+    "savingsVsAllLargePct": 94.03
+  },
+  "semanticCache": {
+    "threshold": 0.88,
+    "workloadQueries": 30,
+    "cacheHits": 20,
+    "cacheHitRate": 0.6667,
+    "postCacheMonthlyUsd": 16.93,
+    "additionalSavingsUsd": 33.85
+  },
+  "promptCompression": {
+    "rawTokens": 1458,
+    "compressedTokens": 828,
+    "tokensSaved": 630,
+    "reductionPct": 43.21
+  },
+  "combinedMonthlySummary": {
+    "baselineAllLargeUsd": 851.18,
+    "routedPlusCacheUsd": 16.93,
+    "totalSavingsUsd": 834.25,
+    "totalSavingsPct": 98.01
+  }
+}
