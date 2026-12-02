@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   UnauthorizedException,
+  ForbiddenException,
   ConflictException,
   Optional,
 } from '@nestjs/common';
@@ -21,6 +22,8 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { ApiKeysService } from '../../api-keys/api-keys.service';
 import { getTraceContext } from '../../observability/trace-context';
+import { isRequestAllowedByScopes } from '../auth/api-key-scopes';
+import { SERVICE_PRINCIPAL_PREFIX } from '../../api-keys/api-keys.service';
 
 /**
  * Production-grade, secure-by-default authentication guard.
@@ -110,6 +113,15 @@ export class AuthGuard implements CanActivate {
     if (!user) {
       throw new UnauthorizedException('Invalid authentication credentials');
     }
+    this.assertNamespaceIsRespected(user);
+
+    // Service API keys are limited to the routes their scopes allow.
+    if (
+      user.serviceKeyId &&
+      !isRequestAllowedByScopes(user.scopes ?? [], request.method, request.originalUrl ?? request.url ?? '')
+    ) {
+      throw new ForbiddenException('API key scope does not permit this request.');
+    }
 
     request.user = user;
     const traceCtx = getTraceContext();
@@ -120,6 +132,13 @@ export class AuthGuard implements CanActivate {
     }
     await this.ensureUserPersisted(user);
     return true;
+  }
+
+  /** Only service API keys may use ids in the `svc-` namespace; humans can't claim a service identity. */
+  private assertNamespaceIsRespected(user: AuthenticatedUser): void {
+    if (!user.serviceKeyId && user.id.startsWith(SERVICE_PRINCIPAL_PREFIX)) {
+      throw new UnauthorizedException('Invalid authentication credentials');
+    }
   }
 
   private extractToken(request: {
@@ -150,14 +169,13 @@ export class AuthGuard implements CanActivate {
     const email = user.email || `${user.id}@promptlab.local`;
     const displayName = user.displayName || user.id;
     const role: UserRole = user.role === 'admin' ? 'admin' : 'user';
+    const isServicePrincipal = Boolean(user.serviceKeyId);
 
     try {
       await this.prisma.user.upsert({
         where: { id: user.id },
-        update: {
-          role,
-          displayName,
-        },
+        // A service key must never rewrite an existing account's role/displayName.
+        update: isServicePrincipal ? {} : { role, displayName },
         create: {
           id: user.id,
           email,

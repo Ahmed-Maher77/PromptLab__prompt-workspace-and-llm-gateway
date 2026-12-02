@@ -178,7 +178,10 @@ export type StreamMessageEvent =
         errorMessage?: string;
       };
     }
-  | { type: 'error'; error?: { message?: string }; message?: string };
+  | { type: 'error'; error?: { code?: string; message?: string }; message?: string };
+
+/** Error code of the synthetic event emitted when a stream closes without `done` or `error`. */
+export const STREAM_INCOMPLETE_CODE = 'STREAM_INCOMPLETE';
 
 @Injectable({
   providedIn: 'root',
@@ -271,34 +274,70 @@ export class ConversationService {
           });
 
           if (!response.ok || !response.body) {
+            // Pre-stream failures (404, 400, 409 CONTEXT_BUDGET_EXCEEDED, 429 ...) arrive as problem+json.
             const text = await response.text().catch(() => response.statusText);
-            subscriber.error({ status: response.status, error: { message: text || 'Stream failed' } });
+            let body: unknown;
+            try {
+              body = JSON.parse(text);
+            } catch {
+              body = undefined;
+            }
+            subscriber.error({
+              status: response.status,
+              error: body && typeof body === 'object' ? body : { message: text || 'Stream failed' },
+            });
             return;
           }
 
           const reader = response.body.getReader();
           const decoder = new TextDecoder();
           let buffer = '';
+          let sawTerminalEvent = false;
 
-          while (true) {
+          const handleLine = (rawLine: string): boolean => {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) return false;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === '[DONE]') return false;
+            try {
+              const parsed = JSON.parse(payload) as StreamMessageEvent;
+              subscriber.next(parsed);
+              if (parsed.type === 'done' || parsed.type === 'error') {
+                sawTerminalEvent = true;
+              }
+              // An error event ends the stream; the server follows it with `end` only.
+              return parsed.type === 'error';
+            } catch {
+              // ignore malformed SSE line
+              return false;
+            }
+          };
+
+          let stop = false;
+          while (!stop) {
             const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
+            buffer += done ? `${decoder.decode()}\n` : decoder.decode(value, { stream: true });
             const lines = buffer.split(/\r?\n/);
             buffer = lines.pop() ?? '';
 
             for (const rawLine of lines) {
-              const line = rawLine.trim();
-              if (!line.startsWith('data:')) continue;
-              const payload = line.slice(5).trim();
-              if (!payload || payload === '[DONE]') continue;
-              try {
-                const parsed = JSON.parse(payload) as StreamMessageEvent;
-                subscriber.next(parsed);
-              } catch {
-                // ignore malformed SSE line
+              if (handleLine(rawLine)) {
+                stop = true;
+                break;
               }
             }
+            if (done) break;
+          }
+          if (stop) {
+            await reader.cancel().catch(() => undefined);
+          }
+
+          if (!sawTerminalEvent) {
+            // The connection closed without `done` or `error` (proxy cut, server crash, aborted upstream).
+            subscriber.next({
+              type: 'error',
+              error: { code: STREAM_INCOMPLETE_CODE, message: 'The stream ended before the reply completed.' },
+            });
           }
           subscriber.complete();
         } catch (err) {

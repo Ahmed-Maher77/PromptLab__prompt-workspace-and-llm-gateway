@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Measures real wall-clock before/after p50 and p95 latencies against the local mock gateway
-// (`scripts/benchmark/simulate.mjs`).
+// (`scripts/benchmark/simulate.mjs`). The cache scenario uses the real `SemanticCacheService` at its shipped
+// default threshold (see real-cache.mjs). Several improvements are produced by the mock itself; see
+// BAKED_IN_EFFECTS below.
 //
 // Usage: npm run benchmark:latency
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -8,7 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { percentile } from './lib.mjs';
 import { KEY, startSimGateway } from './simulate.mjs';
-import { cosine, deterministicEmbed } from './savings-report.mjs';
+import { createBenchmarkCache } from './real-cache.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..', '..');
@@ -73,6 +75,14 @@ function summarize(values) {
   };
 }
 
+export const BAKED_IN_EFFECTS = [
+  'Prefix caching: the mock gateway multiplies a request\'s delay by 0.72 whenever it has already seen the same system prompt (>= 120 chars) for that model (simulate.mjs). The "Stable-prefix" improvement is that coded 28% discount, not a measured provider effect.',
+  'Streaming: the mock emits the first SSE token after 15% of the call\'s delay (simulate.mjs), so the TTFT-vs-full-wait gain is about 85% by construction.',
+  'Semantic cache: the workload is built with repeats (each of the first five tasks is sent three times: twice identical, once without the trailing period), so most queries are designed to hit; a cache hit costs only a local embedding + lookup, with no network call.',
+  'Parallel comparison: two calls with mock delays are run sequentially vs. concurrently, so the gain is roughly the shorter call\'s delay by construction.',
+  'All latencies are scaled by latencyScale against invented per-model delay profiles; they say nothing about real providers.',
+];
+
 export async function runLatencyBeforeAfter(options = {}) {
   const outDir = resolve(options.outDir ?? join(root, 'docs', 'benchmark', 'results'));
   const suite = JSON.parse(await readFile(join(here, 'tasks.json'), 'utf8'));
@@ -105,23 +115,23 @@ export async function runLatencyBeforeAfter(options = {}) {
     // 2. Semantic cache: Uncached (Before) vs Cosine-threshold Cache (After, 15 queries with repeats/paraphrases)
     const uncachedDurations = [];
     const cachedDurations = [];
-    const localCache = [];
+    const benchCache = await createBenchmarkCache();
     let cacheHits = 0;
     const cacheWorkload = suite.tasks.slice(0, 5).flatMap((t) => [t, t, { ...t, user: t.user.replace(/\.$/, '') }]);
     for (const t of cacheWorkload) {
-      const body = { model: 'sim-medium', messages: [{ role: 'system', content: t.system }, { role: 'user', content: t.user }] };
+      const messages = [{ role: 'system', content: t.system }, { role: 'user', content: t.user }];
+      const body = { model: 'sim-medium', messages };
       const uRes = await callGateway(baseUrl, body);
       uncachedDurations.push(uRes.totalMs);
 
       const c0 = performance.now();
-      const vec = deterministicEmbed(t.user);
-      const match = localCache.find((e) => cosine(vec, e.vec) >= 0.88);
-      if (match) {
+      const lookup = await benchCache.lookup(messages, 'sim-medium');
+      if (lookup.hit) {
         cacheHits++;
         cachedDurations.push(performance.now() - c0);
       } else {
         const missRes = await callGateway(baseUrl, body);
-        localCache.push({ vec, content: missRes.content });
+        await benchCache.store(lookup.partitionKey, messages, missRes.content, 'sim-medium');
         cachedDurations.push(performance.now() - c0);
       }
     }
@@ -179,6 +189,7 @@ export async function runLatencyBeforeAfter(options = {}) {
         stubModelBanner: 'Generated with a deterministic stub model — not real model quality',
         latencyScale,
         generatedAt: new Date().toISOString(),
+        bakedInEffects: BAKED_IN_EFFECTS,
       },
       scenarios: [
         {
@@ -187,10 +198,10 @@ export async function runLatencyBeforeAfter(options = {}) {
           after: summarize(parDurations),
         },
         {
-          name: 'Semantic cache (Uncached vs Cosine >= 0.88)',
+          name: `Semantic cache (Uncached vs real SemanticCacheService, cosine >= ${benchCache.threshold})`,
           before: summarize(uncachedDurations),
           after: summarize(cachedDurations),
-          extra: { queries: cacheWorkload.length, cacheHits },
+          extra: { queries: cacheWorkload.length, cacheHits, threshold: benchCache.threshold },
         },
         {
           name: 'Prefix assembly (Dynamic-first vs Stable-prefix)',
@@ -230,6 +241,10 @@ export async function runLatencyBeforeAfter(options = {}) {
       `- Semantic cache hit count: **${cacheHits}/${cacheWorkload.length}** queries served from cache.`,
       `- Prefix-stable prompt assembly reported **${prefixCachedTokensTotal}** cached prefix tokens across ${stablePrefixDurations.length} calls.`,
       '- Streaming SSE measures Time-To-First-Token (TTFT) against full non-streamed completion wait.',
+      '',
+      '## What is baked into these numbers',
+      '',
+      ...BAKED_IN_EFFECTS.map((e) => `- ${e}`),
       '',
     ].join('\n');
 

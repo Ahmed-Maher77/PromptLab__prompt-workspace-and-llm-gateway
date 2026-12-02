@@ -1,10 +1,24 @@
-import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  BadRequestException,
+  ConflictException,
+} from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuthenticatedUser } from '../common/auth/authenticated-user.interface';
 import { IssueServiceKeyDto, RotateServiceKeyDto } from './dto/api-keys.dto';
+import { DEFAULT_API_KEY_SCOPES } from '../common/auth/api-key-scopes';
 
 export const SERVICE_API_KEY_PREFIX = 'plk_';
+/** Every service principal id lives in this namespace; human user ids never do. */
+export const SERVICE_PRINCIPAL_PREFIX = 'svc-';
+
+export function toServicePrincipalId(rawId: string): string {
+  const cleaned = rawId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+  return cleaned.startsWith(SERVICE_PRINCIPAL_PREFIX) ? cleaned : `${SERVICE_PRINCIPAL_PREFIX}${cleaned}`;
+}
 
 export interface ServiceKeyMetadata {
   id: string;
@@ -81,7 +95,8 @@ export class ApiKeysService {
 
     const { plaintextKey, keyPrefix, keyHash } = this.generatePlaintextKey();
     const tenantId = dto.tenantId?.trim() || 'default';
-    const userId = dto.userId?.trim() || `svc-${serviceName.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`;
+    const userId = toServicePrincipalId(dto.userId?.trim() || serviceName);
+    await this.assertPrincipalIsNotHumanUser(userId);
     const role = dto.role === 'admin' ? 'admin' : 'user';
     const expiresAt = this.computeExpiry(dto.expiresInDays);
 
@@ -94,7 +109,7 @@ export class ApiKeysService {
         keyPrefix,
         keyHash,
         status: 'active',
-        scopes: (dto.scopes ?? ['llm:execute']) as any,
+        scopes: (dto.scopes ?? DEFAULT_API_KEY_SCOPES) as any,
         expiresAt,
         createdBy: adminUserId,
       },
@@ -105,6 +120,21 @@ export class ApiKeysService {
       key: this.toMetadata(created),
       plaintextKey,
     };
+  }
+
+  /**
+   * Rejects a principal id that already belongs to a user row that is not a service
+   * principal, so issuing a key can never take over (or later overwrite) a human account.
+   */
+  private async assertPrincipalIsNotHumanUser(userId: string): Promise<void> {
+    const existingUser = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!existingUser) return;
+    const existingKey = await this.prisma.serviceApiKey.findFirst({ where: { userId } });
+    if (!existingKey) {
+      throw new ConflictException(
+        `Principal id "${userId}" already belongs to a non-service user; choose a different userId.`,
+      );
+    }
   }
 
   async listKeys(serviceName?: string): Promise<ServiceKeyMetadata[]> {
@@ -120,21 +150,27 @@ export class ApiKeysService {
     if (!existing) {
       throw new NotFoundException(`Service API key "${id}" not found.`);
     }
-    if (existing.status === 'revoked') {
-      throw new BadRequestException('Cannot rotate a revoked API key.');
+    if (existing.status !== 'active') {
+      throw new BadRequestException(
+        `Cannot rotate an API key with status '${existing.status}'; only active keys can be rotated.`,
+      );
     }
 
     const { plaintextKey, keyPrefix, keyHash } = this.generatePlaintextKey();
     const expiresAt = this.computeExpiry(dto.expiresInDays);
 
     const created = await this.prisma.$transaction(async (tx) => {
-      await tx.serviceApiKey.update({
-        where: { id: existing.id },
+      // Atomic compare-and-set: of two concurrent rotations only one can flip 'active' -> 'rotated'.
+      const flipped = await tx.serviceApiKey.updateMany({
+        where: { id: existing.id, status: 'active' },
         data: {
           status: 'rotated',
           revokedAt: new Date(),
         },
       });
+      if (flipped.count !== 1) {
+        throw new ConflictException('API key was already rotated, revoked or expired; it cannot be rotated again.');
+      }
 
       return tx.serviceApiKey.create({
         data: {
@@ -222,14 +258,17 @@ export class ApiKeysService {
       })
       .catch(() => undefined);
 
+    // Legacy rows may hold un-namespaced ids; always present them in the svc- namespace.
+    const principalId = toServicePrincipalId(record.userId);
     return {
-      id: record.userId,
-      email: `${record.userId}@service.promptlab.local`,
+      id: principalId,
+      email: `${principalId}@service.promptlab.local`,
       displayName: `${record.serviceName} (Service)`,
       role: record.role,
       tenantId: record.tenantId,
       serviceName: record.serviceName,
       serviceKeyId: record.id,
+      scopes: Array.isArray(record.scopes) ? (record.scopes as string[]) : [],
     };
   }
 }

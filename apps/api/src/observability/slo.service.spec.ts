@@ -3,7 +3,8 @@ import { TraceRecord } from './observability.types';
 
 function makeTrace(overrides: Partial<TraceRecord>): TraceRecord {
   return {
-    id: '4bf92f3577b34da6a3ce929d0e0e4736',
+    id: 'record-1',
+    traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
     name: 'Playground',
     operation: 'playground.execute',
     feature: 'prompt_studio',

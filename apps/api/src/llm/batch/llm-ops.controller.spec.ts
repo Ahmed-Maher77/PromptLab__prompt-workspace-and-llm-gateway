@@ -1,5 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { LlmOpsController } from './llm-ops.controller';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { LlmOpsController, FanoutRequestDto, MAX_FANOUT_CALLS } from './llm-ops.controller';
 import { ModelRouterService } from '../routing/model-router.service';
 import { SemanticCacheService } from '../semantic-cache/semantic-cache.service';
 import { BatchService } from './batch.service';
@@ -16,7 +18,10 @@ describe('LlmOpsController', () => {
     cancelBatch: jest.fn().mockResolvedValue({ id: 'b-1', status: 'cancelled' }),
   };
   const mockExec = {
-    executeMany: jest.fn().mockResolvedValue([{ success: true, content: 'A' }, { success: true, content: 'B' }]),
+    executeManySettled: jest.fn().mockResolvedValue([
+      { status: 'fulfilled', value: { success: true, content: 'A' } },
+      { status: 'fulfilled', value: { success: true, content: 'B' } },
+    ]),
   };
 
   beforeEach(async () => {
@@ -45,7 +50,7 @@ describe('LlmOpsController', () => {
       user,
     );
     expect(fanoutRes).toHaveLength(2);
-    expect(mockExec.executeMany).toHaveBeenCalled();
+    expect(mockExec.executeManySettled).toHaveBeenCalled();
 
     const batch = await controller.createBatch(
       { items: [{ messages: [{ role: 'user', content: 'x' }] }] },
@@ -54,5 +59,38 @@ describe('LlmOpsController', () => {
     expect(batch.status).toBe('queued');
     expect(await controller.getBatch('b-1', 'u-1')).toMatchObject({ status: 'completed' });
     expect(await controller.cancelBatch('b-1', 'u-1')).toMatchObject({ status: 'cancelled' });
+  });
+  it('returns per-call results when some fan-out calls fail instead of failing the whole request', async () => {
+    mockExec.executeManySettled.mockResolvedValueOnce([
+      { status: 'fulfilled', value: { success: true, content: 'A' } },
+      { status: 'rejected', reason: new Error('quota exceeded') },
+    ]);
+    const user = { id: 'u-1', email: 'u@b', displayName: 'U', role: 'user' };
+
+    const res = (await controller.fanout(
+      { calls: [{ messages: [{ role: 'user', content: 'A' }] }, { messages: [{ role: 'user', content: 'B' }] }] },
+      user,
+    )) as any[];
+
+    expect(res[0]).toMatchObject({ success: true, content: 'A' });
+    expect(res[1]).toMatchObject({ success: false, index: 1, errorMessage: 'quota exceeded' });
+  });
+
+  it('bounds fan-out size and restricts cache stats to admins', async () => {
+    const dto = plainToInstance(FanoutRequestDto, {
+      calls: Array.from({ length: MAX_FANOUT_CALLS + 1 }, () => ({
+        messages: [{ role: 'user', content: 'x' }],
+      })),
+    });
+    const errors = await validate(dto);
+    expect(errors.some((e) => e.property === 'calls')).toBe(true);
+
+    const okDto = plainToInstance(FanoutRequestDto, {
+      calls: [{ messages: [{ role: 'user', content: 'x' }] }],
+    });
+    expect(await validate(okDto)).toHaveLength(0);
+
+    const roles = Reflect.getMetadata('roles', LlmOpsController.prototype.getCacheStats);
+    expect(roles).toEqual(['admin']);
   });
 });

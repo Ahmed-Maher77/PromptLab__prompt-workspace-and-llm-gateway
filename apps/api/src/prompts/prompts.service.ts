@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProvidersService, CompletionResult } from '../providers/providers.service';
-import { LlmExecutionService } from '../llm/llm-execution.service';
+import { LlmExecutionService, LlmStreamEvent } from '../llm/llm-execution.service';
 import { assemblePrefixStableMessages } from '../llm/prefix-cache';
 import { CreatePromptDto, PromptVariableDto, FewShotExampleDto } from './dto/create-prompt.dto';
 import { CreateVersionDto } from './dto/create-version.dto';
@@ -436,12 +436,12 @@ export class PromptsService {
    * Streams a playground prompt execution over SSE while honoring prefix-stable assembly,
    * optional semantic caching, and complexity routing.
    */
-  async *runPlaygroundStream(
+  async runPlaygroundStream(
     dto: RunPlaygroundDto,
     userId: string,
     idempotencyKey?: string,
     signal?: AbortSignal,
-  ) {
+  ): Promise<AsyncGenerator<LlmStreamEvent>> {
     const preview = this.resolveTemplate({
       templateBody: dto.templateBody,
       variables: dto.variables,
@@ -469,7 +469,7 @@ export class PromptsService {
       messages = [{ role: 'user', content: preview.resolvedPrompt }];
     }
 
-    yield* this.llmExecutionService.executeStream({
+    return this.llmExecutionService.executeStream({
       userId,
       operation: 'playground.execute',
       feature: 'prompt_studio',

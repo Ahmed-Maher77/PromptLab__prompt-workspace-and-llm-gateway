@@ -506,11 +506,14 @@ export class ProvidersService {
       let ttftMs: number | undefined;
       let reportedModel = params.model;
       let reportedUsage: { promptTokens?: number; completionTokens?: number; totalTokens?: number } = {};
+      let completedNormally = false;
+      let inBandError: string | undefined;
+      let malformedChunks = 0;
 
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        // On end-of-stream flush any final unterminated line so a trailing "data: [DONE]" counts.
+        buffer += done ? `${decoder.decode()}\n` : decoder.decode(value, { stream: true });
 
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() ?? '';
@@ -519,14 +522,32 @@ export class ProvidersService {
           const line = rawLine.trim();
           if (!line.startsWith('data:')) continue;
           const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
+          if (!payload) continue;
+          if (payload === '[DONE]') {
+            completedNormally = true;
+            continue;
+          }
 
           try {
             const parsed = JSON.parse(payload) as Record<string, unknown>;
             if (typeof parsed.model === 'string') {
               reportedModel = parsed.model;
             }
+            if (parsed.error) {
+              const errObj = parsed.error as Record<string, unknown> | string;
+              inBandError =
+                typeof errObj === 'string'
+                  ? errObj
+                  : typeof errObj.message === 'string'
+                    ? errObj.message
+                    : JSON.stringify(errObj);
+              continue;
+            }
             const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+            const finishReason = (choices[0] as Record<string, unknown> | undefined)?.finish_reason;
+            if (typeof finishReason === 'string' && finishReason) {
+              completedNormally = true;
+            }
             const deltaObj = (choices[0] as Record<string, unknown> | undefined)?.delta as
               | Record<string, unknown>
               | undefined;
@@ -547,10 +568,37 @@ export class ProvidersService {
                 totalTokens: typeof u.total_tokens === 'number' ? u.total_tokens : reportedUsage.totalTokens,
               };
             }
-          } catch {
-            // ignore malformed SSE chunk
+          } catch (parseErr) {
+            malformedChunks += 1;
+            this.logger.warn(
+              `Malformed SSE chunk from gateway (requestId="${params.requestId || 'n/a'}"): ` +
+                `${parseErr instanceof Error ? parseErr.message : String(parseErr)}; payload="${payload.slice(0, 120)}"`,
+            );
           }
         }
+        if (done) break;
+      }
+
+      if (inBandError || !completedNormally) {
+        const reason = inBandError
+          ? `Gateway reported an in-stream error: ${inBandError}`
+          : `Gateway stream ended before completion (no [DONE] or finish_reason${
+              malformedChunks > 0 ? `; ${malformedChunks} malformed chunk(s) skipped` : ''
+            }).`;
+        this.logger.warn(`${reason} requestId="${params.requestId || 'n/a'}"`);
+        yield {
+          type: 'done',
+          result: {
+            success: false,
+            model: reportedModel,
+            content: accumulated,
+            latencyMs: Date.now() - startTime,
+            ttftMs,
+            errorType: 'provider_error',
+            errorMessage: reason,
+          },
+        };
+        return;
       }
 
       const promptTokens =

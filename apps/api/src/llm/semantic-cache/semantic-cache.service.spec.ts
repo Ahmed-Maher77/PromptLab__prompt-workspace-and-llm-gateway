@@ -104,4 +104,97 @@ describe('SemanticCacheService', () => {
     expect(cache.getStats().evictions).toBe(1);
     expect(cache.getStats().embedder).toBe('custom-test-embedder');
   });
+  describe('last-turn embedding with exact-prefix partitioning', () => {
+    const LONG_SYSTEM = `You are a support agent for ACME. ${'Follow the refund policy carefully and be polite. '.repeat(40)}`;
+    const value = (content: string) => ({
+      content,
+      model: 'gpt-4o-mini',
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15, source: 'provider-reported' as const },
+      cost: 0.0001,
+    });
+    const newCache = () =>
+      new SemanticCacheService(new LocalDeterministicEmbedder(), {
+        SEMANTIC_CACHE_ENABLED: true,
+        SEMANTIC_CACHE_THRESHOLD: 0.92,
+        SEMANTIC_CACHE_TTL_MS: 60_000,
+        SEMANTIC_CACHE_MAX_ENTRIES: 50,
+      });
+    const msgs = (question: string, system = LONG_SYSTEM) => [
+      { role: 'system', content: system },
+      { role: 'user', content: question },
+    ];
+    const base = { userId: 'u1', model: 'gpt-4o-mini' };
+
+    it('misses for opposite questions behind a long shared system prompt', async () => {
+      const cache = newCache();
+      const approve = msgs('Approve the refund for order 1234.');
+      const deny = msgs('Deny the refund for order 1234.');
+      await cache.storeResponse({
+        partitionKey: cache.buildPartitionKey({ ...base, messages: approve }),
+        messages: approve,
+        value: value('Refund approved.'),
+      });
+      const result = await cache.lookup({
+        partitionKey: cache.buildPartitionKey({ ...base, messages: deny }),
+        messages: deny,
+      });
+      expect(result.hit).toBe(false);
+    });
+
+    it('hits for a near-identical question with an identical prefix', async () => {
+      const cache = newCache();
+      const first = msgs('Summarize the quarterly Kubernetes migration plan.');
+      const second = msgs('Summarize the quarterly Kubernetes migration plan');
+      await cache.storeResponse({
+        partitionKey: cache.buildPartitionKey({ ...base, messages: first }),
+        messages: first,
+        value: value('Stateless services first.'),
+      });
+      const result = await cache.lookup({
+        partitionKey: cache.buildPartitionKey({ ...base, messages: second }),
+        messages: second,
+      });
+      expect(result.hit).toBe(true);
+      expect(result.entry?.content).toBe('Stateless services first.');
+    });
+
+    it('misses when the system prompt or history differs even for the same question', async () => {
+      const cache = newCache();
+      const question = 'Summarize the quarterly Kubernetes migration plan.';
+      const first = msgs(question);
+      const other = msgs(question, `${LONG_SYSTEM} Always answer in French.`);
+      await cache.storeResponse({
+        partitionKey: cache.buildPartitionKey({ ...base, messages: first }),
+        messages: first,
+        value: value('English answer'),
+      });
+      const result = await cache.lookup({
+        partitionKey: cache.buildPartitionKey({ ...base, messages: other }),
+        messages: other,
+      });
+      expect(result.hit).toBe(false);
+    });
+
+    it('misses when maxTokens, provider or model differ', async () => {
+      const cache = newCache();
+      const messages = msgs('Summarize the quarterly Kubernetes migration plan.');
+      await cache.storeResponse({
+        partitionKey: cache.buildPartitionKey({ ...base, maxTokens: 256, messages }),
+        messages,
+        value: value('Short'),
+      });
+      for (const variant of [{ maxTokens: 2048 }, { provider: 'other' }, { model: 'gpt-4o' }]) {
+        const result = await cache.lookup({
+          partitionKey: cache.buildPartitionKey({ ...base, maxTokens: 256, ...variant, messages }),
+          messages,
+        });
+        expect(result.hit).toBe(false);
+      }
+      const same = await cache.lookup({
+        partitionKey: cache.buildPartitionKey({ ...base, maxTokens: 256, messages }),
+        messages,
+      });
+      expect(same.hit).toBe(true);
+    });
+  });
 });

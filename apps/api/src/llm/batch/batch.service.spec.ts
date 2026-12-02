@@ -81,4 +81,25 @@ describe('BatchService', () => {
     await expect(service.createBatch({ user, items: [] })).rejects.toThrow(BadRequestException);
     await expect(service.getBatch('missing', 'u-1')).rejects.toThrow(NotFoundException);
   });
+  it('leaves useSemanticCache undefined unless the item sets it, so SEMANTIC_CACHE_ENABLED decides', async () => {
+    const user = { id: 'u-1', email: 'u@b', displayName: 'U', role: 'user', tenantId: 'acme' };
+    const queued = await service.createBatch({
+      user,
+      processAsync: false,
+      items: [
+        { customId: 'c1', model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'Item 1' }] },
+        {
+          customId: 'c2',
+          model: 'gpt-4o-mini',
+          useSemanticCache: false,
+          messages: [{ role: 'user', content: 'Item 2' }],
+        },
+      ],
+    });
+    await service.processBatch(queued.batchId, user, 2);
+
+    const calls = mockExec.execute.mock.calls.map(([params]: any[]) => params);
+    expect(calls.find((c: any) => c.messages[0].content === 'Item 1').useSemanticCache).toBeUndefined();
+    expect(calls.find((c: any) => c.messages[0].content === 'Item 2').useSemanticCache).toBe(false);
+  });
 });

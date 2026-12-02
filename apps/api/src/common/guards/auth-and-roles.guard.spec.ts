@@ -65,8 +65,9 @@ describe('Authentication & Authorization Security Invariants', () => {
   function createMockContext(
     headers: Record<string, string> = {},
     user?: unknown,
+    req: { method?: string; originalUrl?: string } = {},
   ): ExecutionContext {
-    const request: Record<string, unknown> = { headers, user };
+    const request: Record<string, unknown> = { headers, user, ...req };
     return {
       switchToHttp: () => ({
         getRequest: () => request,
@@ -594,6 +595,7 @@ describe('Authentication & Authorization Security Invariants', () => {
             tenantId: 'tenant-a',
             serviceName: 'worker',
             serviceKeyId: 'key-1',
+            scopes: ['llm:execute'],
           })
           .mockResolvedValueOnce(null),
       };
@@ -605,7 +607,11 @@ describe('Authentication & Authorization Security Invariants', () => {
         mockApiKeysService as any,
       );
 
-      const okCtx = createMockContext({ 'x-api-key': 'plk_valid_service_key_123456' });
+      const okCtx = createMockContext(
+        { 'x-api-key': 'plk_valid_service_key_123456' },
+        undefined,
+        { method: 'POST', originalUrl: '/api/llm/fanout' },
+      );
       await expect(guard.canActivate(okCtx)).resolves.toBe(true);
       expect((okCtx.switchToHttp().getRequest() as any).user).toMatchObject({
         serviceName: 'worker',
@@ -615,6 +621,86 @@ describe('Authentication & Authorization Security Invariants', () => {
 
       const revokedCtx = createMockContext({ 'x-api-key': 'plk_revoked_service_key_123456' });
       await expect(guard.canActivate(revokedCtx)).rejects.toThrow(UnauthorizedException);
+    });
+    describe('service principals', () => {
+      const serviceUser = (overrides: Record<string, unknown> = {}) => ({
+        id: 'svc-worker',
+        email: 'svc-worker@service.promptlab.local',
+        displayName: 'worker (Service)',
+        role: 'admin',
+        serviceName: 'worker',
+        serviceKeyId: 'key-1',
+        scopes: ['llm:execute'],
+        ...overrides,
+      });
+      const guardWithServiceUser = (user: unknown, prisma: any) =>
+        new AuthGuard(reflector, validateEnvironment({ ...process.env }), jwtService, prisma, {
+          validateKey: jest.fn().mockResolvedValue(user),
+        } as any);
+      const serviceCtx = (method: string, originalUrl: string) =>
+        createMockContext({ 'x-api-key': 'plk_valid_service_key_123456' }, undefined, { method, originalUrl });
+
+      it('never overwrites role/displayName of an existing user when a service key authenticates', async () => {
+        const prisma = { user: { upsert: jest.fn().mockResolvedValue({}) } };
+        const guard = guardWithServiceUser(serviceUser(), prisma);
+
+        await guard.canActivate(serviceCtx('POST', '/api/llm/fanout'));
+
+        expect(prisma.user.upsert).toHaveBeenCalledWith({
+          where: { id: 'svc-worker' },
+          update: {},
+          create: expect.objectContaining({ id: 'svc-worker', role: 'admin' }),
+        });
+      });
+
+      it('rejects a human credential that claims an id in the svc- service namespace', async () => {
+        const prisma = { user: { upsert: jest.fn() } };
+        const spoofed = new AuthGuard(
+          reflector,
+          validateEnvironment({
+            ...process.env,
+            AUTH_API_KEYS: 'spoof-key-user-at-least-32-characters-long!!:svc-worker:admin',
+          }),
+          jwtService,
+          prisma as any,
+        );
+
+        await expect(
+          spoofed.canActivate(
+            createMockContext({ 'x-api-key': 'spoof-key-user-at-least-32-characters-long!!' }),
+          ),
+        ).rejects.toThrow(UnauthorizedException);
+        expect(prisma.user.upsert).not.toHaveBeenCalled();
+      });
+
+      it('enforces API-key scopes against the request method and path', async () => {
+        const prisma = { user: { upsert: jest.fn().mockResolvedValue({}) } };
+        const guard = guardWithServiceUser(serviceUser(), prisma);
+
+        await expect(guard.canActivate(serviceCtx('POST', '/api/llm/fanout?x=1'))).resolves.toBe(true);
+        await expect(guard.canActivate(serviceCtx('POST', '/api/conversations/c1/messages'))).resolves.toBe(true);
+        await expect(guard.canActivate(serviceCtx('GET', '/api/usage/ledger'))).rejects.toThrow(ForbiddenException);
+        await expect(guard.canActivate(serviceCtx('POST', '/api/api-keys'))).rejects.toThrow(ForbiddenException);
+        await expect(guard.canActivate(serviceCtx('DELETE', '/api/llm/batches'))).rejects.toThrow(
+          ForbiddenException,
+        );
+      });
+
+      it('grants usage:read and admin:* scopes their routes and ignores unknown scopes', async () => {
+        const prisma = { user: { upsert: jest.fn().mockResolvedValue({}) } };
+
+        const usage = guardWithServiceUser(serviceUser({ scopes: ['usage:read'] }), prisma);
+        await expect(usage.canActivate(serviceCtx('GET', '/api/usage/ledger'))).resolves.toBe(true);
+        await expect(usage.canActivate(serviceCtx('POST', '/api/llm/fanout'))).rejects.toThrow(ForbiddenException);
+
+        const admin = guardWithServiceUser(serviceUser({ scopes: ['admin:*'] }), prisma);
+        await expect(admin.canActivate(serviceCtx('POST', '/api/api-keys'))).resolves.toBe(true);
+
+        const unknown = guardWithServiceUser(serviceUser({ scopes: ['made:up'] }), prisma);
+        await expect(unknown.canActivate(serviceCtx('POST', '/api/llm/fanout'))).rejects.toThrow(
+          ForbiddenException,
+        );
+      });
     });
   });
 });

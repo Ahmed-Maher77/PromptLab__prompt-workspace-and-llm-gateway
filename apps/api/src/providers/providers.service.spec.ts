@@ -509,5 +509,92 @@ describe('ProvidersService', () => {
       expect(doneEv?.result.content).toBe('Hello world');
       expect(doneEv?.result.usage?.totalTokens).toBe(12);
     });
+    const streamResponse = (chunks: string[]) => {
+      const encoder = new TextEncoder();
+      let idx = 0;
+      return {
+        ok: true,
+        headers: {
+          get: (h: string) => (h.toLowerCase() === 'content-type' ? 'text/event-stream' : null),
+        },
+        body: {
+          getReader: () => ({
+            read: async () =>
+              idx < chunks.length
+                ? { done: false, value: encoder.encode(chunks[idx++]) }
+                : { done: true, value: undefined },
+          }),
+        },
+      } as unknown as Response;
+    };
+    const collect = async () => {
+      const events: any[] = [];
+      for await (const ev of service.executeChatCompletionStream({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hi' }],
+      })) {
+        events.push(ev);
+      }
+      return events;
+    };
+
+    it('treats a stream that ends without [DONE] or finish_reason as failed', async () => {
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          streamResponse(['data: {"choices":[{"delta":{"content":"partial"}}]}\n\n']),
+        );
+      const events = await collect();
+      const done = events.find((e) => e.type === 'done');
+      expect(done.result.success).toBe(false);
+      expect(done.result.errorType).toBe('provider_error');
+      expect(done.result.errorMessage).toContain('ended before completion');
+    });
+
+    it('accepts a finish_reason as completion and a trailing unterminated [DONE] line', async () => {
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          streamResponse(['data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n']),
+        );
+      expect((await collect()).find((e) => e.type === 'done').result.success).toBe(true);
+
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          streamResponse(['data: {"choices":[{"delta":{"content":"ok"}}]}\n\n', 'data: [DONE]']),
+        );
+      expect((await collect()).find((e) => e.type === 'done').result.success).toBe(true);
+    });
+
+    it('surfaces in-band error chunks as a failed result', async () => {
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          streamResponse([
+            'data: {"choices":[{"delta":{"content":"par"}}]}\n\n',
+            'data: {"error":{"message":"upstream exploded"}}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        );
+      const done = (await collect()).find((e) => e.type === 'done');
+      expect(done.result.success).toBe(false);
+      expect(done.result.errorMessage).toContain('upstream exploded');
+    });
+
+    it('logs malformed chunks instead of silently ignoring them', async () => {
+      const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          streamResponse([
+            'data: {not json}\n\n',
+            'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+          ]),
+        );
+      const done = (await collect()).find((e) => e.type === 'done');
+      expect(done.result.success).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Malformed SSE chunk'));
+    });
   });
 });

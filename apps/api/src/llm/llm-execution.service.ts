@@ -185,8 +185,11 @@ export class LlmExecutionService {
             userId: params.userId,
             tenantId,
             model: effectiveModel,
+            provider: effectiveProvider,
             temperature: params.temperature,
+            maxTokens: params.maxTokens,
             responseFormat: params.responseFormat,
+            messages: params.messages,
           })
         : undefined;
 
@@ -597,8 +600,11 @@ export class LlmExecutionService {
             userId: params.userId,
             tenantId,
             model: effectiveModel,
+            provider: effectiveProvider,
             temperature: params.temperature,
+            maxTokens: params.maxTokens,
             responseFormat: params.responseFormat,
+            messages: params.messages,
           })
         : undefined;
 
@@ -796,10 +802,42 @@ export class LlmExecutionService {
       };
     } finally {
       if (reserved) {
+        // Always release/reconcile the reservation, including when the client disconnected
+        // (aborted signal) or the consumer stopped iterating before the stream finished.
         const reconcileSpan = trace?.startSpan('quota.reconcile', { requestId });
-        const isSuccess = Boolean(completionResult?.success);
-        await this.usageService
-          .reconcileUsage({
+        try {
+          const isSuccess = Boolean(completionResult?.success);
+          const errorMsg =
+            completionResult?.errorMessage ||
+            executionError?.message ||
+            (params.signal?.aborted ? 'Client disconnected before the stream completed.' : undefined) ||
+            (!completionResult ? 'Stream ended without completion result.' : undefined);
+          const typedError = this.mapErrorType(completionResult?.errorType, executionError);
+          const responseBody = isSuccess
+            ? {
+                success: true,
+                model: completionResult?.model || effectiveModel,
+                content: completionResult?.content || '',
+                latencyMs: completionResult?.latencyMs || 0,
+                usage: completionResult?.usage,
+                cost: completionResult?.cost ?? null,
+                costSource: completionResult?.costSource,
+                upstreamStatus: completionResult?.upstreamStatus,
+                traceId: trace?.traceId,
+                requestId,
+              }
+            : {
+                success: false,
+                model: effectiveModel,
+                latencyMs: completionResult?.latencyMs || 0,
+                error: errorMsg,
+                errorType: typedError,
+                upstreamStatus: completionResult?.upstreamStatus,
+                traceId: trace?.traceId,
+                requestId,
+              };
+
+          await this.usageService.reconcileUsage({
             requestId,
             userId: params.userId,
             success: isSuccess,
@@ -807,12 +845,19 @@ export class LlmExecutionService {
             latencyMs: completionResult?.latencyMs,
             cost: completionResult?.cost ?? null,
             costSource: completionResult?.costSource,
-            error: completionResult?.errorMessage || executionError?.message,
-            errorType: this.mapErrorType(completionResult?.errorType, executionError),
+            error: errorMsg,
+            errorType: typedError,
             traceId: trace?.traceId,
-          })
-          .catch(() => undefined);
-        reconcileSpan?.end('ok');
+            responseBody,
+          });
+          reconcileSpan?.end('ok');
+        } catch (reconcileErr: any) {
+          reconcileSpan?.end('error', { error: reconcileErr?.message || String(reconcileErr) });
+          this.logger.error(
+            `Failed to reconcile streamed usage for ${requestId}: ${reconcileErr?.message || reconcileErr}`,
+            reconcileErr?.stack,
+          );
+        }
       }
 
       trace?.complete({

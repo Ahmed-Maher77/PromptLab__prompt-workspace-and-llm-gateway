@@ -32,7 +32,8 @@ describe('ObservabilityComponent', () => {
 
   const mockTraces: TraceRecord[] = [
     {
-      id: 'trace-11111111111111111111111111111111',
+      id: 'record-1',
+      traceId: '11111111111111111111111111111111',
       name: 'Playground Execution',
       operation: 'playground.execute',
       status: 'success',
@@ -75,7 +76,8 @@ describe('ObservabilityComponent', () => {
       ],
     },
     {
-      id: 'trace-22222222222222222222222222222222',
+      id: 'record-2',
+      traceId: '22222222222222222222222222222222',
       name: 'Comparison Slot Run',
       operation: 'comparison.slot',
       status: 'error',

@@ -29,12 +29,14 @@ export class ObservabilityController {
     @Query('model') model?: string,
     @Query('operation') operation?: string,
     @Query('limit') limit?: string,
+    @Query('traceId') traceId?: string,
   ) {
     const numLimit = limit ? parseInt(limit, 10) : 50;
     return this.observabilityService.getTraces({
       status,
       model,
       operation,
+      traceId,
       limit: numLimit,
     });
   }

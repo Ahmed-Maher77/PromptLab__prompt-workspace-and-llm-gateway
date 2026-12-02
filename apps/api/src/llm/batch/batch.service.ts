@@ -116,7 +116,7 @@ export class BatchService {
             temperature: item.temperature,
             maxTokens: item.maxTokens,
             autoRoute: item.autoRoute,
-            useSemanticCache: item.useSemanticCache ?? true,
+            useSemanticCache: item.useSemanticCache,
             idempotencyKey: `batch-${batchId}-${idx}`,
             name: `Batch ${batchId.slice(0, 8)} #${idx}`,
           });

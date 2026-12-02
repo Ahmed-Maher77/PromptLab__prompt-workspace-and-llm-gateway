@@ -5,8 +5,13 @@ import {
   OnApplicationShutdown,
   Optional,
   NotFoundException,
+  BadRequestException,
+  BadGatewayException,
+  UnprocessableEntityException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'crypto';
 import {
   context,
   Span,
@@ -89,7 +94,10 @@ export interface ActiveSpan {
 }
 
 export interface ActiveTraceContext {
+  /** Request-level correlation id (W3C trace id); may be shared by several trace records. */
   traceId: string;
+  /** Unique id of the record this trace produces (what getTrace / evaluations address). */
+  recordId: string;
   rootSpanId: string;
   traceparent: string;
   startSpan: (name: string, attributes?: Record<string, unknown>) => ActiveSpan;
@@ -253,6 +261,7 @@ export class ObservabilityService implements OnApplicationShutdown {
     const rootContext = otelTrace.setSpan(parentContext, rootOtelSpan);
     const { traceId, spanId: rootSpanId } = rootOtelSpan.spanContext();
     const traceparent = `00-${traceId}-${rootSpanId}-01`;
+    const recordId = randomUUID();
     const spans: TraceSpan[] = [];
     const otelSpans = new Map<string, Span>();
 
@@ -397,7 +406,8 @@ export class ObservabilityService implements OnApplicationShutdown {
       });
 
       const record: TraceRecord = {
-        id: traceId,
+        id: recordId,
+        traceId,
         name: params.name,
         operation: params.operation,
         feature,
@@ -425,7 +435,7 @@ export class ObservabilityService implements OnApplicationShutdown {
           ...(completeParams.metadata || {}),
         },
         spans,
-        evaluations: this.evaluationsByTrace.get(traceId) ?? [],
+        evaluations: this.evaluationsByTrace.get(recordId) ?? [],
       };
 
       this.recordTrace(record);
@@ -434,6 +444,7 @@ export class ObservabilityService implements OnApplicationShutdown {
 
     return {
       traceId,
+      recordId,
       rootSpanId,
       traceparent,
       startSpan,
@@ -484,6 +495,7 @@ export class ObservabilityService implements OnApplicationShutdown {
     model?: string;
     operation?: string;
     feature?: string;
+    traceId?: string;
     limit?: number;
   }): TraceRecord[] {
     let result = [...this.traceBuffer];
@@ -500,18 +512,22 @@ export class ObservabilityService implements OnApplicationShutdown {
     if (filters?.feature) {
       result = result.filter((t) => t.feature === filters.feature);
     }
+    if (filters?.traceId) {
+      result = result.filter((t) => t.traceId === filters.traceId?.toLowerCase());
+    }
 
     const limit = Math.min(200, Math.max(1, filters?.limit || 50));
     return result.slice(0, limit);
   }
 
   /**
-   * Returns a specific trace record by ID.
+   * Returns one trace record by its unique record id. The request-level correlation id
+   * (`traceId`) can match several records, so use getTraces({ traceId }) for that.
    */
-  getTrace(traceId: string): TraceRecord | null {
-    const found = this.traceBuffer.find((t) => t.id === traceId) || null;
+  getTrace(recordId: string): TraceRecord | null {
+    const found = this.traceBuffer.find((t) => t.id === recordId) || null;
     if (!found) return null;
-    const evals = this.evaluationsByTrace.get(traceId);
+    const evals = this.evaluationsByTrace.get(recordId);
     if (evals && evals.length > 0) {
       return { ...found, evaluations: evals };
     }
@@ -611,13 +627,13 @@ export class ObservabilityService implements OnApplicationShutdown {
    * to a trace in memory and persists it to PostgreSQL when available.
    */
   async evaluateTrace(
-    traceId: string,
+    recordId: string,
     dto: EvaluateTraceDto,
     evaluatorUserId: string,
   ): Promise<TraceEvaluationRecord> {
-    const trace = this.getTrace(traceId);
+    const trace = this.getTrace(recordId);
     if (!trace) {
-      throw new NotFoundException(`Trace with ID "${traceId}" was not found.`);
+      throw new NotFoundException(`Trace with ID "${recordId}" was not found.`);
     }
 
     const rubric = dto.rubric || 'overall_quality';
@@ -629,10 +645,19 @@ export class ObservabilityService implements OnApplicationShutdown {
     let judgeModel: string | null = dto.judgeModel ?? null;
 
     if (score === undefined) {
-      if (dto.runJudge !== false && this.providersService && (dto.prompt || dto.output)) {
-        const targetModel = dto.judgeModel || trace.model || 'gpt-4o-mini';
-        judgeModel = targetModel;
-        const judgeResult = await this.providersService.executeChatCompletion({
+      const canRunJudge = dto.runJudge !== false && this.providersService && (dto.prompt || dto.output);
+      if (!canRunJudge || !this.providersService) {
+        // Never fabricate a score: without an explicit score the judge must actually run.
+        throw new BadRequestException(
+          'Provide an explicit "score", or provide "prompt"/"output" and leave "runJudge" enabled so the LLM judge can score the trace.',
+        );
+      }
+
+      const targetModel = dto.judgeModel || trace.model || 'gpt-4o-mini';
+      judgeModel = targetModel;
+      let judgeResult: Awaited<ReturnType<ProvidersService['executeChatCompletion']>>;
+      try {
+        judgeResult = await this.providersService.executeChatCompletion({
           model: targetModel,
           temperature: 0,
           maxTokens: 300,
@@ -646,37 +671,44 @@ export class ObservabilityService implements OnApplicationShutdown {
             },
             {
               role: 'user',
-              content: `Prompt:\n${dto.prompt ?? '(not provided)'}\n\nOutput:\n${dto.output ?? '(not provided)'}`,
+              content: `Prompt:
+${dto.prompt ?? '(not provided)'}
+
+Output:
+${dto.output ?? '(not provided)'}`,
             },
           ],
-          traceId,
+          traceId: trace.traceId,
         });
-
-        const parsed = this.parseJudgeResponse(judgeResult.success ? judgeResult.content : undefined, maxScore);
-        if (parsed) {
-          score = parsed.score;
-          reasoning = parsed.reasoning;
-          dimensions = parsed.dimensions;
-          evaluator = 'llm-judge';
-        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger.warn(`LLM judge call failed for trace ${recordId}: ${message}`);
+        throw new BadGatewayException(`LLM judge call failed: ${message}`);
       }
 
-      if (score === undefined) {
-        // Deterministic fallback scoring when no explicit score and gateway is unavailable or skipped
-        const outputLen = (dto.output ?? '').trim().length;
-        const baseScore = trace.status === 'success' ? (outputLen > 20 ? 4 : 3) : 1;
-        score = Math.min(maxScore, baseScore);
-        reasoning =
-          reasoning ||
-          `Deterministic heuristic evaluation (trace status=${trace.status}, outputChars=${outputLen}).`;
-        evaluator = 'heuristic-fallback';
+      if (!judgeResult.success) {
+        const message = judgeResult.errorMessage || judgeResult.errorType || 'unknown judge error';
+        this.logger.warn(`LLM judge failed for trace ${recordId}: ${message}`);
+        throw new BadGatewayException(`LLM judge failed: ${message}`);
       }
+
+      const parsed = this.parseJudgeResponse(judgeResult.content, maxScore);
+      if (!parsed) {
+        this.logger.warn(`LLM judge returned an unparseable response for trace ${recordId}.`);
+        throw new UnprocessableEntityException(
+          'LLM judge returned a response that is not valid score JSON; no evaluation was stored.',
+        );
+      }
+      score = parsed.score;
+      reasoning = parsed.reasoning;
+      dimensions = parsed.dimensions;
+      evaluator = 'llm-judge';
     }
 
     const clampedScore = Math.max(0, Math.min(maxScore, Math.round(score * 100) / 100));
     let record: TraceEvaluationRecord = {
       id: `eval-${generateSpanId()}`,
-      traceId,
+      traceId: recordId,
       evaluator,
       judgeModel,
       score: clampedScore,
@@ -692,7 +724,7 @@ export class ObservabilityService implements OnApplicationShutdown {
       try {
         const saved = await this.prisma.traceEvaluation.create({
           data: {
-            traceId,
+            traceId: recordId,
             evaluator,
             judgeModel,
             score: clampedScore,
@@ -717,16 +749,17 @@ export class ObservabilityService implements OnApplicationShutdown {
           createdAt: saved.createdAt.toISOString(),
         };
       } catch (err) {
-        this.logger.warn(
-          `Could not persist trace evaluation for ${traceId} to DB: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        // Do not hand back an unsaved record with a made-up id as if it had been persisted.
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger.error(`Could not persist trace evaluation for ${recordId} to DB: ${message}`);
+        throw new ServiceUnavailableException('The evaluation could not be saved; please retry.');
       }
     }
 
-    const existing = this.evaluationsByTrace.get(traceId) ?? [];
+    const existing = this.evaluationsByTrace.get(recordId) ?? [];
     existing.unshift(record);
-    this.evaluationsByTrace.set(traceId, existing);
-    const inBuffer = this.traceBuffer.find((t) => t.id === traceId);
+    this.evaluationsByTrace.set(recordId, existing);
+    const inBuffer = this.traceBuffer.find((t) => t.id === recordId);
     if (inBuffer) {
       inBuffer.evaluations = existing;
     }
@@ -734,11 +767,11 @@ export class ObservabilityService implements OnApplicationShutdown {
     return sanitizeTelemetry(record);
   }
 
-  async getTraceEvaluations(traceId: string): Promise<TraceEvaluationRecord[]> {
+  async getTraceEvaluations(recordId: string): Promise<TraceEvaluationRecord[]> {
     if (this.prisma?.traceEvaluation) {
       try {
         const rows = await this.prisma.traceEvaluation.findMany({
-          where: { traceId },
+          where: { traceId: recordId },
           orderBy: { createdAt: 'desc' },
         });
         if (rows.length > 0) {
@@ -760,7 +793,7 @@ export class ObservabilityService implements OnApplicationShutdown {
         // fall back to in-memory buffer
       }
     }
-    return this.evaluationsByTrace.get(traceId) ?? [];
+    return this.evaluationsByTrace.get(recordId) ?? [];
   }
 
   private parseJudgeResponse(

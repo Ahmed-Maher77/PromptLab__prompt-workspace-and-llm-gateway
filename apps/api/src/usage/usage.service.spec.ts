@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { Prisma } from '@prisma/client';
 import { UsageService } from './usage.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { HttpException, HttpStatus, NotFoundException } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, NotFoundException } from '@nestjs/common';
 import { APP_CONFIG } from '../common/config/env.validation';
 import { ModelCatalogService } from '../providers/model-catalog.service';
 
@@ -1096,6 +1096,49 @@ describe('UsageService', () => {
       });
       expect(report.byTenant[0]).toMatchObject({ tenantId: 'globex', estimatedCostUsd: 0.005 });
       expect(report.byFeature[0]).toMatchObject({ feature: 'conversations', totalTokens: 300 });
+      expect(report.truncated).toBe(false);
+    });
+
+    it('rejects invalid or inverted from/to dates with 400', async () => {
+      await expect(
+        service.getCostAttribution({ callerUserId: 'a', callerRole: 'admin', from: 'not-a-date' }),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.getCostAttribution({ callerUserId: 'a', callerRole: 'admin', to: '2026-13-45' }),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.getCostAttribution({
+          callerUserId: 'a',
+          callerRole: 'admin',
+          from: '2026-12-02',
+          to: '2026-12-01',
+        }),
+      ).rejects.toThrow(BadRequestException);
+      expect(mockPrisma.usageRecord.findMany).not.toHaveBeenCalled();
+    });
+
+    it('signals truncation when more than the record limit matched and aggregates only the limit', async () => {
+      const row = (i: number) => ({
+        id: `u-${i}`,
+        requestId: `req-${i}`,
+        userId: 'user-1',
+        tenantId: 'acme',
+        feature: 'f',
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        inputTokens: 1,
+        outputTokens: 1,
+        estimatedCost: new Prisma.Decimal('0'),
+        operation: 'op',
+      });
+      mockPrisma.usageRecord.findMany.mockResolvedValueOnce(Array.from({ length: 5001 }, (_, i) => row(i)));
+
+      const report = await service.getCostAttribution({ callerUserId: 'a', callerRole: 'admin' });
+
+      expect(report.truncated).toBe(true);
+      expect(report.recordLimit).toBe(5000);
+      expect(report.totals.requests).toBe(5000);
+      expect(mockPrisma.usageRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({ take: 5001 }));
     });
 
     it('returns egress audit entries with service, model, tokens, latency, requestId and fallback flag', async () => {

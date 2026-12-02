@@ -55,6 +55,7 @@ describe('ObservabilityService', () => {
     const mockTraces: TraceRecord[] = [
       {
         id: 'trace-1',
+        traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
         name: 'playground.execute',
         operation: 'playground.execute',
         status: 'success',
@@ -96,6 +97,7 @@ describe('ObservabilityService', () => {
   it('fetches single trace by ID', (done) => {
     const mockTrace: TraceRecord = {
       id: 'trace-1',
+      traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
       name: 'playground.execute',
       operation: 'playground.execute',
       status: 'success',

@@ -635,6 +635,114 @@ describe('LlmExecutionService', () => {
       expect(cachedEvents.find((e) => e.type === 'done')?.result.cacheHit).toBe(true);
       expect(streamProviderMock.executeChatCompletionStream).toHaveBeenCalledTimes(1);
     });
+    describe('streaming reconciliation', () => {
+      const successDone = {
+        type: 'done',
+        result: {
+          success: true,
+          model: 'gpt-4o-mini',
+          content: 'Streamed reply',
+          latencyMs: 30,
+          cost: 0.0001,
+          costSource: 'catalog-estimate',
+          usage: { promptTokens: 10, completionTokens: 2, totalTokens: 12, source: 'provider-reported' },
+        },
+      };
+      const buildService = (providerStream: (params: any) => AsyncGenerator<any>) =>
+        new LlmExecutionService(
+          usageServiceMock as any,
+          observabilityServiceMock as any,
+          { ...providersServiceMock, executeChatCompletionStream: jest.fn(providerStream) } as any,
+          modelCatalogMock as any,
+        );
+      const drain = async (gen: AsyncGenerator<any>) => {
+        const events: any[] = [];
+        for await (const ev of gen) events.push(ev);
+        return events;
+      };
+
+      it('reconciles with the stored responseBody so replay of a finished stream works', async () => {
+        const svc = buildService(async function* () {
+          yield { type: 'delta', content: 'Streamed reply', ttftMs: 5 };
+          yield successDone;
+        });
+
+        await drain(svc.executeStream({ ...baseParams, idempotencyKey: 'stream-key-1' }));
+
+        expect(usageServiceMock.reconcileUsage).toHaveBeenCalledTimes(1);
+        const arg = usageServiceMock.reconcileUsage.mock.calls[0][0];
+        expect(arg.success).toBe(true);
+        expect(arg.responseBody).toMatchObject({
+          success: true,
+          content: 'Streamed reply',
+          model: 'gpt-4o-mini',
+          requestId: 'stream-key-1',
+          usage: { totalTokens: 12 },
+        });
+
+        // A second call with the same key replays from that body instead of hitting the provider.
+        usageServiceMock.reserveUsage.mockResolvedValueOnce({
+          success: true,
+          created: false,
+          record: { id: 'rec-1', status: 'reconciled', responseBody: arg.responseBody },
+        });
+        const replay = await drain(svc.executeStream({ ...baseParams, idempotencyKey: 'stream-key-1' }));
+        expect(replay.find((e) => e.type === 'done')?.result).toMatchObject({
+          isReplay: true,
+          content: 'Streamed reply',
+        });
+      });
+
+      it('logs reconcile failures instead of swallowing them', async () => {
+        const svc = buildService(async function* () {
+          yield successDone;
+        });
+        const errorSpy = jest.spyOn((svc as any).logger, 'error').mockImplementation(() => undefined);
+        usageServiceMock.reconcileUsage.mockRejectedValueOnce(new Error('ledger unavailable'));
+
+        const events = await drain(svc.executeStream({ ...baseParams, idempotencyKey: 'stream-key-2' }));
+
+        expect(events.find((e) => e.type === 'done')).toBeDefined();
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining('ledger unavailable'),
+          expect.anything(),
+        );
+      });
+
+      it('releases the reservation as failed when the client disconnects mid-stream', async () => {
+        const controller = new AbortController();
+        let upstreamSignal: AbortSignal | undefined;
+        const svc = buildService(async function* (params: any) {
+          upstreamSignal = params.signal;
+          yield { type: 'delta', content: 'partial', ttftMs: 5 };
+          yield {
+            type: 'done',
+            result: {
+              success: false,
+              model: 'gpt-4o-mini',
+              latencyMs: 10,
+              errorType: 'gateway_unreachable',
+              errorMessage: 'This operation was aborted',
+            },
+          };
+        });
+
+        const gen = svc.executeStream({ ...baseParams, idempotencyKey: 'stream-key-3', signal: controller.signal });
+        await gen.next(); // meta
+        await gen.next(); // delta
+        controller.abort(); // client went away: res 'close' fires the abort
+        await gen.return(undefined); // consumer stops reading (response closed)
+
+        expect(upstreamSignal).toBe(controller.signal);
+        expect(controller.signal.aborted).toBe(true);
+        expect(usageServiceMock.reconcileUsage).toHaveBeenCalledTimes(1);
+        expect(usageServiceMock.reconcileUsage.mock.calls[0][0]).toMatchObject({
+          success: false,
+          requestId: 'stream-key-3',
+          error: expect.stringContaining('Client disconnected'),
+        });
+      });
+    });
   });
 });
 

@@ -21,7 +21,7 @@ This runbook covers alerts and incidents for PromptLab's distributed tracing, st
 | Cost Anomaly Alert (`tokens` or `cost_usd` spike) | Warning / Critical | `GET /api/observability/alerts` | Inspect offending `traceId`, `feature`, `userId`, and `model` in `/observability`. |
 | Latency SLO Breach (`latency_p50` / `latency_p95`) | Warning / Critical | `GET /api/observability/slos` & `GET /api/observability/metrics` | Compare per-stage p50/p95 (`quota_reserve`, `retrieval`, `compaction`, `gateway_call`) to isolate bottleneck. |
 | Availability SLO Breach (`< 99.5%`) | Critical | `GET /api/observability/slos` | Inspect traces with `status=error` (excludes `rate_limited` per ADR-015) and check [Gateway Runbook](./gateway-runbook.md). |
-| Missing/Broken Trace Correlation | Warning | Response `X-Trace-Id` vs `/api/observability/traces/:traceId` | Verify `requestIdHandler` is mounted before routes and clients do not strip `X-Trace-Id` / `traceparent`. |
+| Missing/Broken Trace Correlation | Warning | Response `X-Trace-Id` vs `/api/observability/traces?traceId=<X-Trace-Id>` (a request can produce several trace records sharing that id; each record has its own unique `id`) | Verify `requestIdHandler` is mounted before routes and clients do not strip `X-Trace-Id` / `traceparent`. |
 
 ---
 
@@ -47,9 +47,9 @@ If `X-Trace-Id` differs from the trace ID stored in `GET /api/observability/trac
    ```bash
    curl -s -H "x-api-key: $ADMIN_KEY" http://localhost:3100/api/observability/alerts
    ```
-2. Look up the flagged `traceId`:
+2. Look up the flagged trace record (the alert's `traceId` field holds the unique trace record id):
    ```bash
-   curl -s -H "x-api-key: $ADMIN_KEY" http://localhost:3100/api/observability/traces/<traceId>
+   curl -s -H "x-api-key: $ADMIN_KEY" http://localhost:3100/api/observability/traces/<recordId>
    ```
 3. Inspect the trace's spans and attributes:
    - Check `compaction.*` or `prompt.compress` spans: did an uncompacted conversation or missing prompt compression inflate `inputTokens`?

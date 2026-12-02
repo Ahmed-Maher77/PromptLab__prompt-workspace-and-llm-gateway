@@ -18,6 +18,8 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
+type CacheMessage = { role: string; content: string };
+
 export interface SemanticCacheEntryValue {
   content: string;
   model: string;
@@ -96,20 +98,59 @@ export class SemanticCacheService {
     return this.defaultThreshold;
   }
 
+  /**
+   * The partition key scopes a cache entry to everything that must match
+   * EXACTLY for a stored answer to be reusable: tenant/user, model, provider,
+   * temperature bucket, response format, maxTokens and an exact hash of every
+   * message except the last user turn (system prompt, history, examples).
+   * Only the last user turn is compared semantically.
+   */
   buildPartitionKey(params: {
     userId: string;
     tenantId?: string;
     model: string;
+    provider?: string;
     temperature?: number;
+    maxTokens?: number;
     responseFormat?: { type: 'json_object' };
+    messages?: CacheMessage[];
   }): string {
     const tempBucket = Math.round((params.temperature ?? 0.7) * 10) / 10;
     const fmt = params.responseFormat?.type || 'text';
-    return `${params.tenantId || params.userId}:${params.model}:${tempBucket}:${fmt}`;
+    const { context } = this.splitMessages(params.messages ?? []);
+    const contextHash = crypto.createHash('sha256').update(context).digest('hex').slice(0, 16);
+    return [
+      params.tenantId || params.userId,
+      params.provider || 'gateway',
+      params.model,
+      tempBucket,
+      fmt,
+      params.maxTokens ?? 'default',
+      contextHash,
+    ].join(':');
   }
 
-  serializeMessages(messages: Array<{ role: string; content: string }>): string {
+  serializeMessages(messages: CacheMessage[]): string {
     return messages.map((m) => `${m.role}: ${m.content.trim()}`).join('\n');
+  }
+
+  /**
+   * Splits a conversation into the semantic query (the last user turn) and the
+   * exact-match context (every other message, order preserved).
+   */
+  splitMessages(messages: CacheMessage[]): { query: string; context: string } {
+    let queryIndex = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') {
+        queryIndex = i;
+        break;
+      }
+    }
+    if (queryIndex < 0) queryIndex = messages.length - 1;
+    if (queryIndex < 0) return { query: '', context: '' };
+    const query = messages[queryIndex].content.trim();
+    const rest = messages.filter((_, i) => i !== queryIndex);
+    return { query, context: `${queryIndex}\n${this.serializeMessages(rest)}` };
   }
 
   async lookup(params: {
@@ -120,7 +161,7 @@ export class SemanticCacheService {
     const now = Date.now();
     this.evictExpired(now);
 
-    const promptText = this.serializeMessages(params.messages);
+    const promptText = this.splitMessages(params.messages).query;
     const queryEmbedding = await this.embedder.embed(promptText);
     const threshold = params.threshold ?? this.defaultThreshold;
 
@@ -171,7 +212,7 @@ export class SemanticCacheService {
     const now = Date.now();
     this.evictExpired(now);
 
-    const promptText = this.serializeMessages(params.messages);
+    const promptText = this.splitMessages(params.messages).query;
     const embedding = await this.embedder.embed(promptText);
     const id = crypto
       .createHash('sha256')

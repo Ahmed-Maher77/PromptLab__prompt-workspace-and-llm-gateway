@@ -64,6 +64,9 @@ export interface CostAttributionBreakdown {
     totalTokens: number;
     estimatedCostUsd: number;
   };
+  /** True when more than `recordLimit` records matched, so totals cover only the most recent ones. */
+  truncated: boolean;
+  recordLimit: number;
   byTenant: Array<{
     tenantId: string;
     requests: number;

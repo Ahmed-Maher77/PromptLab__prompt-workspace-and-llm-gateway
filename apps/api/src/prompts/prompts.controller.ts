@@ -1,5 +1,5 @@
-import { Controller, Get, Post, Body, Param, Query, HttpStatus, Req, Res } from '@nestjs/common';
-import { Request, Response } from 'express';
+import { Controller, Get, Post, Body, Param, Query, Res } from '@nestjs/common';
+import { Response } from 'express';
 import { PromptsService } from './prompts.service';
 import { CreatePromptDto } from './dto/create-prompt.dto';
 import { CreateVersionDto } from './dto/create-version.dto';
@@ -8,6 +8,7 @@ import { ListPromptsQueryDto } from './dto/list-prompts-query.dto';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { IdempotencyKey } from '../common/decorators/idempotency-key.decorator';
 import { ThrottleUser } from '../common/guards/user-throttler.guard';
+import { abortOnClientDisconnect, writeSseStream } from '../common/utils/sse.util';
 
 @Controller('prompts')
 export class PromptsController {
@@ -71,44 +72,18 @@ export class PromptsController {
   async runPlaygroundStream(
     @Body() dto: RunPlaygroundDto,
     @CurrentUser('id') userId: string,
-    @Req() req: Request,
     @Res() res: Response,
     @IdempotencyKey() idempotencyKey?: string,
   ) {
-    res.status(HttpStatus.OK);
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-    if (typeof (res as any).flushHeaders === 'function') {
-      (res as any).flushHeaders();
-    }
-
-    const abortController = new AbortController();
-    req.on('close', () => abortController.abort());
-
-    try {
-      for await (const event of this.promptsService.runPlaygroundStream(
-        dto,
-        userId,
-        idempotencyKey,
-        abortController.signal,
-      )) {
-        if (abortController.signal.aborted) break;
-        res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-      }
-      if (!abortController.signal.aborted) {
-        res.write('event: end\ndata: [DONE]\n\n');
-      }
-    } catch (err: any) {
-      if (!abortController.signal.aborted) {
-        res.write(
-          `event: error\ndata: ${JSON.stringify({ message: err?.message || 'Streaming error' })}\n\n`,
-        );
-      }
-    } finally {
-      res.end();
-    }
+    // Validation (missing variables etc.) runs inside runPlaygroundStream() BEFORE any
+    // header is flushed, so errors reach the client as real 4xx responses.
+    const abortController = abortOnClientDisconnect(res);
+    const events = await this.promptsService.runPlaygroundStream(
+      dto,
+      userId,
+      idempotencyKey,
+      abortController.signal,
+    );
+    await writeSseStream(res, events, abortController.signal);
   }
 }
-

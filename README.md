@@ -47,9 +47,9 @@
 | **Quota governance** | Each user has a monthly token allowance and token-bucket rate limits (`429 + Retry-After`). Tokens are reserved before a call and reconciled after it, with per-tenant, per-feature, and per-service egress audit records persisted to the usage ledger (`GET /usage/attribution`, `GET /usage/egress-audit`). |
 | **Idempotent execution** | Clients send an `Idempotency-Key` header. A retried request replays the stored result instead of calling the model, and therefore paying, a second time. |
 | **Model catalog** | Context limits and pricing are read from the gateway's `/model/info` and cached. Token counts come from a local, model-aware tokenizer (`js-tiktoken`). |
-| **Cost & latency optimizations** | Pluggable semantic cache (`cosine` similarity threshold over deterministic local or gateway embeddings), query-complexity model routing (`POST /llm/route`), async batch execution (`POST /llm/batches`), concurrent fan-out (`POST /llm/fanout`), and prefix-stable message ordering (`assemblePrefixStableMessages`). |
-| **Gateway resilience & security** | Cross-provider request normalization (`OpenAI`, `Anthropic`, `Gemini`), same-model multi-deployment fallback on retryable upstream errors ([ADR-020](docs/knowledge/decisions/adr-020-same-model-deployment-fallback.md)), and per-service `plk_` API keys hashed at rest with issuance, rotation, revocation, and expiry (`/api-keys`). |
-| **Observability** | End-to-end `X-Trace-Id` / W3C `traceparent` propagation (`AsyncLocalStorage`), pipeline-stage spans (`retrieval.*`, `compaction.*`, `tool.call`, `quota.reserve`, `llm.gateway`), p50/p95 stage latencies, per-feature token totals, LLM-as-judge trace evaluations, rolling-baseline cost anomaly alerts, p50/p95/availability SLO alerting, and secret redaction. |
+| **Cost & latency optimizations** | Pluggable semantic cache (`cosine` similarity threshold, default 0.92, over deterministic local or gateway embeddings; only the **last user turn** is embedded, while the system prompt, history, model, provider, temperature, response format and `maxTokens` must match exactly via the partition key), query-complexity model routing (`POST /llm/route`), async batch execution (`POST /llm/batches`), concurrent fan-out (`POST /llm/fanout`, at most 20 calls, per-call results), and prefix-stable message ordering (`assemblePrefixStableMessages`). |
+| **Gateway resilience & security** | Cross-provider request normalization (`OpenAI`, `Anthropic`, `Gemini`), same-model multi-deployment fallback on retryable upstream errors ([ADR-020](docs/knowledge/decisions/adr-020-same-model-deployment-fallback.md)), and per-service `plk_` API keys hashed at rest with issuance, rotation (active keys only, atomic), revocation, and expiry (`/api-keys`). Service principals always live in the `svc-` id namespace (they can never act as or overwrite a human user), and each key's `scopes` (`llm:execute`, `usage:read`, `admin:*`) are enforced against the requested route by the auth guard. |
+| **Observability** | End-to-end `X-Trace-Id` / W3C `traceparent` propagation (`AsyncLocalStorage`), pipeline-stage spans (`retrieval.*`, `compaction.*`, `tool.call`, `quota.reserve`, `litellm.chat_completion`), p50/p95 stage latencies, per-feature token totals, LLM-as-judge trace evaluations, rolling-baseline cost anomaly alerts, p50/p95/availability SLO alerting, and secret redaction. |
 | **Operations** | Liveness and readiness probes, a read-only settings dashboard, RFC 9457 error responses, request IDs on every response, and a Docker Compose stack with health-gated startup. |
 
 ---
@@ -595,27 +595,27 @@ All routes are prefixed with `/api`. Errors use **RFC 9457** `application/proble
 | `POST` | `/tokens/estimate` | Model-aware token estimate for a text or message list. | user |
 | `GET` | `/settings` | Read-only runtime configuration (no secrets). | admin |
 | `GET` | `/observability/status` | Exporter and redaction status. | user |
-| `GET` | `/observability/traces` | Recent traces. | admin |
-| `GET` | `/observability/traces/:traceId` | One trace with its span tree. | admin |
+| `GET` | `/observability/traces` | Recent trace records; filter by `traceId` to list all records of one request. | admin |
+| `GET` | `/observability/traces/:id` | One trace record (unique `id`; its request-level correlation id is the `traceId` field) with its span tree. | admin |
 | `GET` | `/observability/metrics` | Stage p50/p95 latencies and per-feature token totals. | admin |
 | `GET` | `/observability/slos` | Current p50/p95 latency and availability SLO compliance. | admin |
 | `GET` | `/observability/alerts` | Active cost anomaly and SLO breach alerts. | admin |
-| `POST` | `/observability/traces/:traceId/evaluate` | Score a trace with LLM-as-judge or heuristic rubric and store it. | admin |
-| `GET` | `/observability/traces/:traceId/evaluations` | Stored evaluation scores for a trace. | admin |
+| `POST` | `/observability/traces/:id/evaluate` | Store an explicit score, or score the record with an LLM judge. A failing or unparseable judge returns `502` / `422` and nothing is stored (no fabricated score). | admin |
+| `GET` | `/observability/traces/:id/evaluations` | Stored evaluation scores for one trace record. | admin |
 | `POST` | `/observability/clear` | Clear the in-memory trace buffer. | admin |
 | `POST` | `/api-keys` | Issue a per-service `plk_` API key (SHA-256 hashed at rest). | admin |
 | `GET` | `/api-keys` | List issued service API keys (metadata only). | admin |
 | `POST` | `/api-keys/:id/rotate` | Rotate an active service API key. | admin |
 | `POST` | `/api-keys/:id/revoke` | Revoke a service API key immediately. | admin |
-| `GET` | `/usage/attribution` | Per-tenant and per-feature token/cost breakdown. | admin |
+| `GET` | `/usage/attribution` | Per-tenant and per-feature token/cost breakdown (own data for non-admins). `from` / `to` must be valid dates (otherwise `400`); `truncated: true` is returned when more than `recordLimit` (5000) records matched. | user / admin |
 | `GET` | `/usage/egress-audit` | Egress audit ledger across services, models, tokens, latency, and traces. | admin |
 | `POST` | `/llm/route` | Classify prompt complexity and pick a catalog model. | user |
 | `GET` | `/llm/cache/stats` | Semantic cache hit/miss and entry statistics. | admin |
-| `POST` | `/llm/fanout` | Execute independent completion prompts concurrently via `Promise.all`. | user |
+| `POST` | `/llm/fanout` | Execute up to 20 independent completion prompts concurrently via `Promise.allSettled`; each entry is a result or a per-call failure. | user |
 | `POST` | `/llm/batches` | Queue an asynchronous batch of completion items. | user |
 | `GET` | `/llm/batches/:id` | Check status and results for an async batch job. | user |
 | `POST` | `/llm/batches/:id/cancel` | Cancel a queued/running async batch job. | user |
-| `POST` | `/conversations/:id/messages/stream` | Stream an assistant conversation turn over SSE. | user |
+| `POST` | `/conversations/:id/messages/stream` | Stream an assistant conversation turn over SSE. Validation and budget failures (`404`, `409 CONTEXT_BUDGET_EXCEEDED`) are returned as normal 4xx responses before the stream starts; later failures arrive as an `error` event followed by `end`. | user |
 | `POST` | `/conversations/:id/compress/preview` | Preview extractive prompt compression savings before injection. | user |
 | `POST` | `/prompts/run/stream` | Stream a Prompt Studio execution over SSE. | user |
 
@@ -633,6 +633,7 @@ All routes are prefixed with `/api`. Errors use **RFC 9457** `application/proble
 | `npm run test:e2e` | Playwright user journeys (needs a running stack). |
 | `npm run test:flows` | The same journeys with a structured JSON report and screenshots. |
 | `npm run test:benchmark` | Tests for the provider benchmark's scoring, routing and cost logic (no API keys needed). |
+| `npm run benchmark:savings` / `npm run benchmark:latency` | Regenerate the simulated cost-savings and mock-gateway latency reports. The cache scenario runs through the real compiled `SemanticCacheService` (builds `apps/api` first if needed). |
 | `npm run benchmark` | Runs the provider benchmark against a gateway (see [`docs/model-benchmark.md`](docs/model-benchmark.md)). |
 | `npm run build` | Production builds of API and web. |
 | `npm run audit` | Dependency audit with an allow-list that has expiry dates (`audit-ci.json`). |
@@ -694,7 +695,7 @@ See [`docs/observability.md`](docs/observability.md) for details.
 | System topology and data model | [`docs/knowledge/architecture`](docs/knowledge/architecture/index.md) |
 | Runbooks and troubleshooting | [`docs/knowledge/operations`](docs/knowledge/operations/index.md), [`tracing-runbook.md`](docs/knowledge/operations/tracing-runbook.md), [`gateway-runbook.md`](docs/knowledge/operations/gateway-runbook.md) |
 | Provider benchmark, routing matrix and cost model | [`docs/model-benchmark.md`](docs/model-benchmark.md) |
-| Simulated cost savings & mock p50/p95 latency reports | [`cost-savings-simulated-stub.md`](docs/benchmark/results/cost-savings-simulated-stub.md), [`latency-before-after-mock-stub.md`](docs/benchmark/results/latency-before-after-mock-stub.md) |
+| Simulated cost savings & mock p50/p95 latency reports (read the "What is baked into these numbers" section first: the mock gateway applies a 0.72x delay discount for repeated system prompts, emits the first streamed token at 15% of the call delay, and the cache workload is built with repeats) | [`cost-savings-simulated-stub.md`](docs/benchmark/results/cost-savings-simulated-stub.md), [`latency-before-after-mock-stub.md`](docs/benchmark/results/latency-before-after-mock-stub.md) |
 | Demo script | [`docs/demo-script.md`](docs/demo-script.md) |
 | Known limitations | [`docs/known-limitations.md`](docs/known-limitations.md) |
 | Design system | [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) |

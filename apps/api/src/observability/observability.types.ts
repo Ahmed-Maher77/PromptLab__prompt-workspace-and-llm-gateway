@@ -27,6 +27,7 @@ export interface TraceSpan {
 
 export interface TraceEvaluationRecord {
   id: string;
+  /** The unique trace RECORD id (TraceRecord.id) this evaluation belongs to, not the correlation trace id. */
   traceId: string;
   evaluator: string;
   judgeModel?: string | null;
@@ -40,7 +41,10 @@ export interface TraceEvaluationRecord {
 }
 
 export interface TraceRecord {
-  id: string; // 32-char hex traceId
+  /** Unique id of this record. One request can produce several records, so this is NOT the trace id. */
+  id: string;
+  /** 32-char hex W3C trace id: the request-level correlation id, shared by records of one request. */
+  traceId: string;
   name: string;
   operation: TraceOperation;
   feature: string;

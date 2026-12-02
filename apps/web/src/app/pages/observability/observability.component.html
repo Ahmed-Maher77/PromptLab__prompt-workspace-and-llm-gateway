@@ -359,8 +359,8 @@
                     }}</span>
                   </td>
                   <td class="mono">{{ formatCost(trace.estimatedCost) }}</td>
-                  <td class="mono trace-id-col" title="{{ trace.id }}">
-                    {{ trace.id.substring(0, 12) }}…
+                  <td class="mono trace-id-col" title="{{ trace.traceId }}">
+                    {{ trace.traceId.substring(0, 12) }}…
                   </td>
                   <td>
                     <button
@@ -390,8 +390,8 @@
         <div class="drawer-header">
           <div class="drawer-title-group">
             <h3 class="drawer-title" id="trace-drawer-title">Trace Details</h3>
-            <span class="mono text-muted drawer-subtitle">{{
-              selectedTrace.id
+            <span class="mono text-muted drawer-subtitle" title="Trace record {{ selectedTrace.id }}">{{
+              selectedTrace.traceId
             }}</span>
           </div>
           <button
@@ -461,14 +461,14 @@
               <div class="copy-box">
                 <span class="mono traceparent-text">{{
                   selectedTrace.metadata["traceparent"] ||
-                    "00-" + selectedTrace.id + "-...-01"
+                    "00-" + selectedTrace.traceId + "-...-01"
                 }}</span>
                 <button
                   class="btn btn-xs btn-ghost copy-btn"
                   (click)="
                     copyToClipboard(
                       selectedTrace.metadata['traceparent']?.toString() ||
-                        selectedTrace.id,
+                        selectedTrace.traceId,
                       'tp'
                     )
                   "

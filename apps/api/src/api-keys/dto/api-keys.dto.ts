@@ -1,4 +1,5 @@
 import {
+  ArrayMinSize,
   IsArray,
   IsIn,
   IsInt,
@@ -8,6 +9,7 @@ import {
   Min,
   MinLength,
 } from 'class-validator';
+import { API_KEY_SCOPES } from '../../common/auth/api-key-scopes';
 
 export class IssueServiceKeyDto {
   @IsString()
@@ -18,6 +20,10 @@ export class IssueServiceKeyDto {
   @IsString()
   tenantId?: string;
 
+  /**
+   * Optional principal id. It is always placed in the `svc-` namespace (a missing prefix is
+   * added) so a service key can never act as, or overwrite, a human user.
+   */
   @IsOptional()
   @IsString()
   userId?: string;
@@ -28,7 +34,8 @@ export class IssueServiceKeyDto {
 
   @IsOptional()
   @IsArray()
-  @IsString({ each: true })
+  @ArrayMinSize(1)
+  @IsIn(API_KEY_SCOPES, { each: true })
   scopes?: string[];
 
   @IsOptional()

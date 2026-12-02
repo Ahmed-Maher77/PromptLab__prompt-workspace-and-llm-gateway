@@ -8,10 +8,9 @@ import {
   Query,
   HttpCode,
   HttpStatus,
-  Req,
   Res,
 } from '@nestjs/common';
-import { Request, Response } from 'express';
+import { Response } from 'express';
 import { ConversationsService } from './conversations.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 import { SendMessageDto } from './dto/send-message.dto';
@@ -23,6 +22,7 @@ import { PaginationQueryDto } from '../common/dto/pagination.dto';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { IdempotencyKey } from '../common/decorators/idempotency-key.decorator';
 import { ThrottleUser } from '../common/guards/user-throttler.guard';
+import { abortOnClientDisconnect, writeSseStream } from '../common/utils/sse.util';
 
 @Controller('conversations')
 export class ConversationsController {
@@ -86,45 +86,20 @@ export class ConversationsController {
     @Param('id') id: string,
     @CurrentUser('id') userId: string,
     @Body() dto: SendMessageDto,
-    @Req() req: Request,
     @Res() res: Response,
     @IdempotencyKey() idempotencyKey?: string,
   ) {
-    res.status(HttpStatus.OK);
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-    if (typeof (res as any).flushHeaders === 'function') {
-      (res as any).flushHeaders();
-    }
-
-    const abortController = new AbortController();
-    req.on('close', () => abortController.abort());
-
-    try {
-      for await (const event of this.conversationsService.sendMessageStream(
-        id,
-        dto,
-        userId,
-        idempotencyKey,
-        abortController.signal,
-      )) {
-        if (abortController.signal.aborted) break;
-        res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-      }
-      if (!abortController.signal.aborted) {
-        res.write('event: end\ndata: [DONE]\n\n');
-      }
-    } catch (err: any) {
-      if (!abortController.signal.aborted) {
-        res.write(
-          `event: error\ndata: ${JSON.stringify({ message: err?.message || 'Streaming error' })}\n\n`,
-        );
-      }
-    } finally {
-      res.end();
-    }
+    // Validation and context-budget checks run inside sendMessageStream() BEFORE any
+    // header is flushed, so 404 / 400 / 409 CONTEXT_BUDGET_EXCEEDED reach the client as real 4xx.
+    const abortController = abortOnClientDisconnect(res);
+    const events = await this.conversationsService.sendMessageStream(
+      id,
+      dto,
+      userId,
+      idempotencyKey,
+      abortController.signal,
+    );
+    await writeSseStream(res, events, abortController.signal);
   }
 
   @Post(':id/compact/preview')

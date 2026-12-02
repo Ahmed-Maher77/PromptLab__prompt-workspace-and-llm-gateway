@@ -32,6 +32,7 @@ import {
   ConversationMessage,
   ContextInspectionResult,
   CompactionPreviewResult,
+  STREAM_INCOMPLETE_CODE,
 } from '../../services/conversation.service';
 import { PromptService, ModelMetadata } from '../../services/prompt.service';
 import { generateIdempotencyKey } from '../../utils/uuid.util';
@@ -369,6 +370,18 @@ export class ConversationsComponent implements OnInit, OnDestroy {
     this.streamingTtftMs.set(null);
     this.liveStatus.set('Streaming reply...');
 
+    // Every exit path (done, error event, HTTP error, stream closed early) must clear the
+    // busy state; only a successful reply clears the user's input.
+    const finishFailed = (message: string, keepKey: boolean) => {
+      this.sendingMessage.set(false);
+      this.streamingContent.set('');
+      this.liveStatus.set('');
+      this.chatError.set(message);
+      if (!keepKey) {
+        this.currentSendMessageKey = null;
+      }
+    };
+
     this.conversationService.sendMessageStream(conversationId, text, idempotencyKey).subscribe({
       next: (ev) => {
         if (ev.type === 'delta') {
@@ -377,30 +390,39 @@ export class ConversationsComponent implements OnInit, OnDestroy {
             this.streamingTtftMs.set(ev.ttftMs);
           }
         } else if (ev.type === 'done') {
-          this.currentSendMessageKey = null;
-          this.messageInput.set('');
-          this.inputTokensCount.set(0);
-          this.inputTokensMethod.set(null);
           this.sendingMessage.set(false);
           this.streamingContent.set('');
+          this.currentSendMessageKey = null;
           if (ev.result.success) {
+            this.messageInput.set('');
+            this.inputTokensCount.set(0);
+            this.inputTokensMethod.set(null);
             this.liveStatus.set('Assistant replied');
           } else {
+            // The turn failed: keep what the user typed so they can retry.
             this.chatError.set(ev.result.errorMessage || 'Streaming failed.');
           }
           this.selectConversation(conversationId, true);
         } else if (ev.type === 'error') {
-          this.sendingMessage.set(false);
-          this.streamingContent.set('');
-          this.chatError.set(ev.error?.message || ev.message || 'Streaming error');
+          // A stream that closed without a verdict has an unknown outcome, so keep the key for the retry.
+          finishFailed(
+            ev.error?.message || ev.message || 'Streaming error',
+            ev.error?.code === STREAM_INCOMPLETE_CODE,
+          );
         }
       },
       error: (err) => {
-        this.sendingMessage.set(false);
-        this.streamingContent.set('');
-        this.chatError.set(toApiErrorMessage(err, 'Failed to stream message.'));
-        if (!isUnknownOutcomeError(err)) {
-          this.currentSendMessageKey = null;
+        const code = err.error?.code || err.error?.message;
+        const message =
+          code === 'CONTEXT_BUDGET_EXCEEDED'
+            ? "This message plus the pinned context exceeds the conversation's budget — compact history or shorten the message."
+            : toApiErrorMessage(err, 'Failed to stream message.');
+        finishFailed(message, isUnknownOutcomeError(err));
+      },
+      complete: () => {
+        // Defensive: the service always ends with done or error, but never leave the UI busy.
+        if (this.sendingMessage()) {
+          finishFailed('The stream ended unexpectedly.', true);
         }
       },
     });

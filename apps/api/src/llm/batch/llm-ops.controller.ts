@@ -9,6 +9,8 @@ import {
   Query,
 } from '@nestjs/common';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
   IsArray,
   IsBoolean,
   IsInt,
@@ -21,6 +23,7 @@ import {
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { Roles } from '../../common/decorators/roles.decorator';
 import { AuthenticatedUser } from '../../common/auth/authenticated-user.interface';
 import { SemanticCacheService } from '../semantic-cache/semantic-cache.service';
 import { ModelRouterService } from '../routing/model-router.service';
@@ -106,8 +109,13 @@ export class CreateBatchDto {
   concurrency?: number;
 }
 
+/** Upper bound of parallel calls in one fan-out request. */
+export const MAX_FANOUT_CALLS = 20;
+
 export class FanoutRequestDto {
   @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_FANOUT_CALLS)
   @ValidateNested({ each: true })
   @Type(() => BatchItemDto)
   calls!: BatchItemDto[];
@@ -129,6 +137,7 @@ export class LlmOpsController {
   }
 
   @Get('cache/stats')
+  @Roles('admin')
   getCacheStats() {
     return this.semanticCache.getStats();
   }
@@ -136,7 +145,8 @@ export class LlmOpsController {
   @Post('fanout')
   @HttpCode(HttpStatus.OK)
   async fanout(@Body() dto: FanoutRequestDto, @CurrentUser() user: AuthenticatedUser) {
-    return this.llmExecutionService.executeMany(
+    // allSettled: one failing call must not discard the results of the others.
+    const settled = await this.llmExecutionService.executeManySettled(
       dto.calls.map((c, idx) => ({
         userId: user.id,
         tenantId: user.tenantId,
@@ -153,6 +163,18 @@ export class LlmOpsController {
         useSemanticCache: c.useSemanticCache,
         name: `Fanout #${idx + 1}`,
       })),
+    );
+
+    return settled.map((outcome, index) =>
+      outcome.status === 'fulfilled'
+        ? outcome.value
+        : {
+            success: false,
+            index,
+            errorType: 'EXECUTION_EXCEPTION',
+            errorMessage: outcome.reason?.message || String(outcome.reason),
+            statusCode: typeof outcome.reason?.getStatus === 'function' ? outcome.reason.getStatus() : undefined,
+          },
     );
   }
 

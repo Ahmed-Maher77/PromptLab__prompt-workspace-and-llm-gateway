@@ -28,7 +28,10 @@ export interface TraceEvaluationRecord {
 }
 
 export interface TraceRecord {
+  /** Unique id of this record (used to inspect and evaluate it). */
   id: string;
+  /** Request-level correlation id; several records of one request share it. */
+  traceId: string;
   name: string;
   operation:
     | 'playground.execute'

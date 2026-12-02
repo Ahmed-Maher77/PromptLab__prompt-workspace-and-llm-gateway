@@ -1,59 +1,17 @@
 #!/usr/bin/env node
 // Generates a SIMULATED cost savings report directly from the simulated benchmark data
-// (`docs/benchmark/results/SAMPLE-simulated.json`) plus deterministic semantic-cache and
-// prompt-compression measurements over the benchmark tasks.
+// (`docs/benchmark/results/SAMPLE-simulated.json`) plus semantic-cache and prompt-compression measurements
+// over the benchmark tasks. The cache scenario runs through the real `SemanticCacheService` at its shipped
+// default threshold (see real-cache.mjs).
 //
 // Usage: npm run benchmark:savings
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createBenchmarkCache } from './real-cache.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..', '..');
-
-function fnv1a32(input) {
-  let h = 2166136261;
-  for (let i = 0; i < input.length; i++) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
-
-export function deterministicEmbed(text, dims = 256) {
-  const vec = new Array(dims).fill(0);
-  const words = String(text ?? '')
-    .toLowerCase()
-    .replace(/[^a-z0-9\s_-]/g, ' ')
-    .split(/\s+/)
-    .filter(Boolean);
-  const add = (tok, w) => {
-    const h = fnv1a32(tok);
-    vec[h % dims] += (h & 0x80000000 ? -1 : 1) * w;
-  };
-  for (let i = 0; i < words.length; i++) {
-    add(`w:${words[i]}`, 2);
-    if (i + 1 < words.length) add(`b:${words[i]}_${words[i + 1]}`, 1.5);
-    if (words[i].length >= 3) {
-      for (let j = 0; j <= words[i].length - 3; j++) add(`c:${words[i].slice(j, j + 3)}`, 0.5);
-    }
-  }
-  const norm = Math.sqrt(vec.reduce((s, v) => s + v * v, 0));
-  return norm > 0 ? vec.map((v) => v / norm) : vec;
-}
-
-export function cosine(a, b) {
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
-  }
-  const d = Math.sqrt(na) * Math.sqrt(nb);
-  return d === 0 ? 0 : dot / d;
-}
 
 function compressWhitespaceAndDuplicates(text) {
   const seen = new Set();
@@ -69,6 +27,14 @@ function compressWhitespaceAndDuplicates(text) {
     })
     .join('\n');
 }
+
+export const BAKED_IN_ASSUMPTIONS = [
+  'All prices, latencies and accuracies come from invented profiles in scripts/benchmark/simulate.mjs; nothing was measured on a real provider.',
+  'The cache workload is built with repeats: each base query is followed by two near-duplicates, so at most 66.67% of queries can hit. The measured hit rate reflects that construction and the local hashing embedder, not production traffic.',
+  'The post-cache monthly cost multiplies the routed cost by (1 - hit rate), i.e. it assumes production traffic repeats as often as this workload.',
+  'The embedder is the local deterministic feature-hashing embedder, not a semantic model: similarity here is mostly lexical overlap.',
+  'Prompt compression is measured on a synthetic transcript that deliberately contains duplicated lines, so the reduction is an upper-bound illustration.',
+];
 
 export async function generateSavingsReport(options = {}) {
   const samplePath = options.samplePath ?? join(root, 'docs', 'benchmark', 'results', 'SAMPLE-simulated.json');
@@ -88,26 +54,33 @@ export async function generateSavingsReport(options = {}) {
     (((allLarge.monthlyUsd - routed.monthlyUsd) / allLarge.monthlyUsd) * 100).toFixed(2),
   );
 
-  // Measure semantic-cache hit rate over a deterministic 30-query workload (10 base + 20 near-duplicates/repeats)
-  const threshold = 0.88;
-  const cacheEntries = [];
+  // Replay a workload through the REAL SemanticCacheService at its shipped default threshold.
+  // The workload is built with repeats on purpose: every base query is followed by two near-duplicates, so at
+  // most 2/3 of the queries can ever hit. The measured rate shows how the real cache treats those variants;
+  // it is not a prediction of production traffic.
+  const benchCache = await createBenchmarkCache();
+  const threshold = benchCache.threshold;
   const workload = [];
   for (const t of suite.tasks) {
-    workload.push(t.user);
-    workload.push(t.user.replace(/\.$/, '').trim());
-    workload.push(`${t.user} Please answer concisely`);
+    const variants = [t.user, t.user.replace(/\.$/, '').trim(), `${t.user} Please answer concisely`];
+    for (const user of variants) {
+      workload.push([
+        { role: 'system', content: t.system },
+        { role: 'user', content: user },
+      ]);
+    }
   }
 
   let cacheHits = 0;
-  for (const query of workload) {
-    const vec = deterministicEmbed(query);
-    const hit = cacheEntries.some((e) => cosine(vec, e.vec) >= threshold);
-    if (hit) {
+  for (const messages of workload) {
+    const lookup = await benchCache.lookup(messages);
+    if (lookup.hit) {
       cacheHits++;
     } else {
-      cacheEntries.push({ query, vec });
+      await benchCache.store(lookup.partitionKey, messages, 'stub answer');
     }
   }
+  const maxPossibleHitRate = Number(((workload.length - suite.tasks.length) / workload.length).toFixed(4));
   const cacheHitRate = Number((cacheHits / workload.length).toFixed(4));
   const postCacheMonthlyUsd = Number((routed.monthlyUsd * (1 - cacheHitRate)).toFixed(2));
 
@@ -131,6 +104,7 @@ export async function generateSavingsReport(options = {}) {
       stubModelBanner: 'Generated with a deterministic stub model — not real model quality',
       generatedAt: new Date().toISOString(),
       sourceBenchmark: 'docs/benchmark/results/SAMPLE-simulated.json',
+      bakedInAssumptions: BAKED_IN_ASSUMPTIONS,
     },
     baselineStrategies: {
       allOnSimLargeUsd: Number(allLarge.monthlyUsd.toFixed(2)),
@@ -145,7 +119,10 @@ export async function generateSavingsReport(options = {}) {
       savingsVsAllLargePct: routingSavingsVsLargePct,
     },
     semanticCache: {
+      implementation: 'apps/api SemanticCacheService (compiled), shipped default threshold',
+      embedder: benchCache.embedderName,
       threshold,
+      maxPossibleHitRate,
       workloadQueries: workload.length,
       cacheHits,
       cacheHitRate,
@@ -173,7 +150,7 @@ export async function generateSavingsReport(options = {}) {
     '',
     '> **SIMULATED REPORT.** Computed programmatically from `docs/benchmark/results/SAMPLE-simulated.json`',
     '> (invented models `sim-small`, `sim-medium`, `sim-large` on `scripts/benchmark/simulate.mjs`),',
-    '> plus deterministic local semantic-cache and prompt-compression measurements. No live provider was called.',
+    '> plus semantic-cache (real `SemanticCacheService`) and prompt-compression measurements. No live provider was called.',
     '',
     '## 1. Complexity / Task-Type Routing Savings',
     '',
@@ -185,9 +162,10 @@ export async function generateSavingsReport(options = {}) {
     '',
     `- **Routing savings vs all-large baseline:** **$${routingSavingsVsLargeUsd.toFixed(2)} / month (${routingSavingsVsLargePct}%)** at identical ${Math.round(routed.meanPassRate * 100)}% pass rate.`,
     '',
-    '## 2. Semantic Cache Savings (Cosine Threshold 0.88)',
+    `## 2. Semantic Cache Savings (real SemanticCacheService, shipped default threshold ${threshold})`,
     '',
-    `- Workload size: ${workload.length} queries (${suite.tasks.length} unique + ${workload.length - suite.tasks.length} repeats/paraphrases)`,
+    `- Implementation: the compiled API \`SemanticCacheService\` with embedder \`${benchCache.embedderName}\` at its shipped default cosine threshold **${threshold}**. Only the last user turn is compared; the system prompt is part of the exact-match partition key.`,
+    `- Workload size: ${workload.length} queries (${suite.tasks.length} unique + ${workload.length - suite.tasks.length} built-in repeats/paraphrases; maximum possible hit rate ${(maxPossibleHitRate * 100).toFixed(2)}%)`,
     `- Measured cache hits: ${cacheHits} / ${workload.length} (**${(cacheHitRate * 100).toFixed(2)}%** hit rate)`,
     `- Post-cache routed monthly spend: **$${postCacheMonthlyUsd.toFixed(2)}** (additional **$${reportData.semanticCache.additionalSavingsUsd.toFixed(2)}** saved)`,
     '',
@@ -202,6 +180,10 @@ export async function generateSavingsReport(options = {}) {
     `- Baseline (all on \`sim-large\`): **$${reportData.combinedMonthlySummary.baselineAllLargeUsd.toFixed(2)}**`,
     `- Routed + Semantic Cache: **$${reportData.combinedMonthlySummary.routedPlusCacheUsd.toFixed(2)}**`,
     `- Total simulated monthly savings: **$${totalMonthlySavingsVsLargeUsd.toFixed(2)} (${totalMonthlySavingsVsLargePct}%)**`,
+    '',
+    '## 5. What is baked into these numbers',
+    '',
+    ...BAKED_IN_ASSUMPTIONS.map((a) => `- ${a}`),
     '',
   ].join('\n');
 

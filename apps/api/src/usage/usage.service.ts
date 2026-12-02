@@ -642,18 +642,35 @@ export class UsageService {
     }
     if (params.tenantId) where.tenantId = params.tenantId;
     if (params.feature) where.feature = params.feature;
-    if (params.from || params.to) {
+    const parseDate = (label: 'from' | 'to', value?: string): Date | undefined => {
+      if (!value) return undefined;
+      const parsed = new Date(value);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new BadRequestException(`Query parameter "${label}" must be a valid ISO-8601 date.`);
+      }
+      return parsed;
+    };
+    const fromDate = parseDate('from', params.from);
+    const toDate = parseDate('to', params.to);
+    if (fromDate && toDate && fromDate.getTime() > toDate.getTime()) {
+      throw new BadRequestException('Query parameter "from" must not be after "to".');
+    }
+    if (fromDate || toDate) {
       where.createdAt = {
-        ...(params.from ? { gte: new Date(params.from) } : {}),
-        ...(params.to ? { lte: new Date(params.to) } : {}),
+        ...(fromDate ? { gte: fromDate } : {}),
+        ...(toDate ? { lte: toDate } : {}),
       };
     }
 
-    const records = await this.prisma.usageRecord.findMany({
+    // Fetch one extra row so truncation can be reported instead of silently under-counting.
+    const recordLimit = 5000;
+    const fetched = await this.prisma.usageRecord.findMany({
       where,
       orderBy: { createdAt: 'desc' },
-      take: 5000,
+      take: recordLimit + 1,
     });
+    const truncated = fetched.length > recordLimit;
+    const records = truncated ? fetched.slice(0, recordLimit) : fetched;
 
     const roundUsd = (val: number) => Math.round(val * 1_000_000) / 1_000_000;
     const tenantMap = new Map<string, { requests: number; totalTokens: number; estimatedCostUsd: number }>();
@@ -706,6 +723,8 @@ export class UsageService {
         totalTokens: totalInput + totalOutput,
         estimatedCostUsd: roundUsd(totalCost),
       },
+      truncated,
+      recordLimit,
       byTenant: Array.from(tenantMap.entries())
         .map(([tenantId, stats]) => ({ tenantId, ...stats }))
         .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd),
