@@ -17,21 +17,22 @@
 ## Contents
 
 1. [Features](#features)
-2. [Architecture](#architecture)
-3. [How a model call works](#how-a-model-call-works)
-4. [Usage accounting](#usage-accounting)
-5. [Conversations and context compaction](#conversations-and-context-compaction)
-6. [Data model](#data-model)
-7. [Tech stack](#tech-stack)
-8. [Repository layout](#repository-layout)
-9. [Getting started](#getting-started)
-10. [Configuration](#configuration)
-11. [Authentication and roles](#authentication-and-roles)
-12. [API reference](#api-reference)
-13. [Testing and CI](#testing-and-ci)
-14. [Observability](#observability)
-15. [Security](#security)
-16. [Documentation](#documentation)
+2. [Screenshots](#screenshots)
+3. [Architecture](#architecture)
+4. [How a model call works](#how-a-model-call-works)
+5. [Usage accounting](#usage-accounting)
+6. [Conversations and context compaction](#conversations-and-context-compaction)
+7. [Data model](#data-model)
+8. [Tech stack](#tech-stack)
+9. [Repository layout](#repository-layout)
+10. [Getting started](#getting-started)
+11. [Configuration](#configuration)
+12. [Authentication and roles](#authentication-and-roles)
+13. [API reference](#api-reference)
+14. [Testing and CI](#testing-and-ci)
+15. [Observability](#observability)
+16. [Security](#security)
+17. [Documentation](#documentation)
 
 ---
 
@@ -48,6 +49,24 @@
 | **Model catalog** | Context limits and pricing are read from the gateway's `/model/info` and cached. Token counts come from a local, model-aware tokenizer (`js-tiktoken`). |
 | **Observability** | W3C `traceparent` propagation, span trees per request, an in-memory trace viewer, and optional export to OpenTelemetry (OTLP/HTTP) and Langfuse. Secrets are redacted before anything is exported or logged. |
 | **Operations** | Liveness and readiness probes, a read-only settings dashboard, RFC 9457 error responses, request IDs on every response, and a Docker Compose stack with health-gated startup. |
+
+---
+
+## Screenshots
+
+Captured from a local run with demo data. Model replies, latency and cost in the comparison and conversation views come from a local mock of the LiteLLM gateway, not from live provider calls.
+
+**Prompt Studio.** A versioned template with detected `{{variables}}` and the live resolved-prompt preview.
+
+![Prompt Studio editing version 2 of a support ticket classifier, with sample variable values and the resolved prompt](docs/screenshots/prompt-studio.png)
+
+**Model comparison.** The same prompt version run on two models, with latency, tokens, cost, automated criteria and manual ratings per slot.
+
+![Side-by-side comparison of two models running the same prompt version](docs/screenshots/model-comparison.png)
+
+**Conversations.** A multi-turn session with per-message token counts and the active context budget.
+
+![Conversation view with system instruction, user and assistant turns and the context budget bar](docs/screenshots/conversations.png)
 
 ---
 
