@@ -28,6 +28,7 @@ const SECRET_VALUE_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
   { pattern: /Bearer\s+[A-Za-z0-9_\-.]+/gi, replacement: '[REDACTED_BEARER]' },
   { pattern: /sk-[A-Za-z0-9_\-]{10,}/g, replacement: '[REDACTED_API_KEY]' },
   { pattern: /pk-[A-Za-z0-9_\-]{10,}/g, replacement: '[REDACTED_API_KEY]' },
+  { pattern: /plk_[A-Za-z0-9_\-]{10,}/g, replacement: '[REDACTED_API_KEY]' },
 ];
 
 /**

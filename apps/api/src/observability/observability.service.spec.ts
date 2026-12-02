@@ -416,4 +416,147 @@ describe('ObservabilityService', () => {
       expect(ids.generateSpanId()).toMatch(/^[0-9a-f]{16}$/);
     });
   });
+
+  describe('pipeline stage spans, per-feature token usage, trace correlation & LLM-as-judge', () => {
+    it('records retrieval, tool_call, compaction, quota and gateway spans and computes p50/p95 stage latencies and per-feature usage', () => {
+      const trace = service.startTrace({
+        name: 'conv-turn',
+        operation: 'conversation.turn',
+        feature: 'conversations',
+        model: 'gpt-4o-mini',
+        provider: 'openai',
+        userId: 'user-1',
+      });
+
+      const retrievalSpan = trace.startRetrievalSpan('postgres_context', { messageCount: 5 });
+      retrievalSpan.end('ok');
+
+      const compactionSpan = trace.startCompactionSpan('compress', { tokensSaved: 120 });
+      compactionSpan.end('ok');
+
+      const toolSpan = trace.startToolCallSpan('criteria_evaluator', { passed: true });
+      toolSpan.end('ok');
+
+      const reserveSpan = trace.startSpan('quota.reserve');
+      reserveSpan.end('ok');
+
+      const gwSpan = trace.startSpan('litellm.chat_completion');
+      gwSpan.end('ok');
+
+      trace.recordPreSpan({
+        name: 'compaction.summarize',
+        stage: 'compaction',
+        startTime: new Date(Date.now() - 25),
+        endTime: new Date(),
+        status: 'ok',
+      });
+
+      const record = trace.complete({
+        status: 'success',
+        usage: { promptTokens: 200, completionTokens: 80, totalTokens: 280, source: 'provider-reported' },
+        cost: 0.0002,
+      });
+
+      expect(record.feature).toBe('conversations');
+      expect(record.spans.some((s) => s.stage === 'retrieval')).toBe(true);
+      expect(record.spans.some((s) => s.stage === 'tool_call')).toBe(true);
+      expect(record.spans.some((s) => s.stage === 'compaction')).toBe(true);
+      expect(record.spans.some((s) => s.stage === 'quota_reserve')).toBe(true);
+      expect(record.spans.some((s) => s.stage === 'gateway_call')).toBe(true);
+
+      const metrics = service.getMetrics();
+      expect(metrics.totalTraces).toBe(1);
+      expect(metrics.stageLatencies.find((s) => s.stage === 'retrieval')?.count).toBe(1);
+      expect(metrics.stageLatencies.find((s) => s.stage === 'compaction')?.count).toBe(2);
+      expect(metrics.featureUsage).toEqual([
+        {
+          feature: 'conversations',
+          traceCount: 1,
+          inputTokens: 200,
+          outputTokens: 80,
+          totalTokens: 280,
+          estimatedCostUsd: 0.0002,
+        },
+      ]);
+    });
+
+    it('preserves ambient AsyncLocalStorage traceId across request -> trace -> OTel span', async () => {
+      const { runWithTraceContext } = require('./trace-context');
+      const expectedTraceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+
+      const record = await runWithTraceContext(
+        {
+          traceId: expectedTraceId,
+          requestId: 'req-corr-1',
+          userAction: 'playground.submit',
+        },
+        async () => {
+          const trace = service.startTrace({
+            name: 'correlated-run',
+            operation: 'playground.execute',
+            model: 'gpt-4o-mini',
+            provider: 'openai',
+          });
+          return trace.complete({ status: 'success' });
+        },
+      );
+
+      expect(record.id).toBe(expectedTraceId);
+      expect(record.userAction).toBe('playground.submit');
+      expect(record.metadata.traceparent).toMatch(new RegExp(`^00-${expectedTraceId}-[0-9a-f]{16}-01$`));
+    });
+
+    it('runs LLM-as-judge evaluation, stores in Prisma when available, and attaches to trace', async () => {
+      const prismaMock = {
+        traceEvaluation: {
+          create: jest.fn().mockImplementation(async ({ data }: any) => ({
+            id: 'eval-db-1',
+            ...data,
+            createdAt: new Date('2026-12-02T12:00:00Z'),
+          })),
+          findMany: jest.fn().mockResolvedValue([]),
+        },
+      };
+      const providersMock = {
+        executeChatCompletion: jest.fn().mockResolvedValue({
+          success: true,
+          model: 'gpt-4o-mini',
+          content: JSON.stringify({
+            score: 4.5,
+            reasoning: 'Accurate and concise.',
+            dimensions: { relevance: 5, accuracy: 4, clarity: 4.5 },
+          }),
+          latencyMs: 110,
+        }),
+      };
+
+      const judgeObs = new ObservabilityService(
+        { ENABLE_TELEMETRY: true } as any,
+        configServiceMock as any,
+        [],
+        prismaMock as any,
+        providersMock as any,
+      );
+
+      const trace = judgeObs.startTrace({
+        name: 'judged-run',
+        operation: 'playground.execute',
+        model: 'gpt-4o-mini',
+        provider: 'openai',
+      });
+      const rec = trace.complete({ status: 'success' });
+
+      const evalRecord = await judgeObs.evaluateTrace(
+        rec.id,
+        { prompt: 'Explain CAP theorem', output: 'Consistency, Availability, Partition Tolerance.' },
+        'admin-1',
+      );
+
+      expect(providersMock.executeChatCompletion).toHaveBeenCalled();
+      expect(prismaMock.traceEvaluation.create).toHaveBeenCalled();
+      expect(evalRecord.evaluator).toBe('llm-judge');
+      expect(evalRecord.score).toBe(4.5);
+      expect(judgeObs.getTrace(rec.id)?.evaluations).toHaveLength(1);
+    });
+  });
 });

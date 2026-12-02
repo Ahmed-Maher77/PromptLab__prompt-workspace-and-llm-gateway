@@ -2,6 +2,7 @@ import {
   Controller,
   Get,
   Post,
+  Body,
   Param,
   Query,
   NotFoundException,
@@ -9,18 +10,11 @@ import {
   Inject,
 } from '@nestjs/common';
 import { ObservabilityService } from './observability.service';
+import { EvaluateTraceDto } from './dto/evaluate-trace.dto';
 import { Roles } from '../common/decorators/roles.decorator';
+import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { AUTH_CONFIG, ValidatedEnvironment } from '../common/config/env.validation';
 
-/**
- * Controller for retrieving in-memory distributed traces and telemetry status.
- *
- * NOTE: For this local developer POC environment, endpoints are open to facilitate
- * debugging, local trace waterfall inspection, and demo resets.
- * In a multi-tenant production environment, these endpoints MUST be guarded by
- * administrative role-based access control (e.g. @Roles('admin') / @UseGuards(AdminAuthGuard))
- * to prevent unauthorized cross-tenant trace inspection or ring-buffer clearing.
- */
 @Controller('observability')
 export class ObservabilityController {
   constructor(
@@ -55,6 +49,40 @@ export class ObservabilityController {
     return trace;
   }
 
+  @Post('traces/:traceId/evaluate')
+  @Roles('admin')
+  evaluateTrace(
+    @Param('traceId') traceId: string,
+    @Body() dto: EvaluateTraceDto,
+    @CurrentUser('id') userId: string,
+  ) {
+    return this.observabilityService.evaluateTrace(traceId, dto, userId);
+  }
+
+  @Get('traces/:traceId/evaluations')
+  @Roles('admin')
+  getTraceEvaluations(@Param('traceId') traceId: string) {
+    return this.observabilityService.getTraceEvaluations(traceId);
+  }
+
+  @Get('metrics')
+  @Roles('admin')
+  getMetrics() {
+    return this.observabilityService.getMetrics();
+  }
+
+  @Get('slos')
+  @Roles('admin')
+  getSlos() {
+    return this.observabilityService.getSlos();
+  }
+
+  @Get('alerts')
+  @Roles('admin')
+  getAlerts() {
+    return this.observabilityService.getAlerts();
+  }
+
   @Get('status')
   getStatus() {
     return this.observabilityService.getStatus();
@@ -70,4 +98,3 @@ export class ObservabilityController {
     return { success: true, message: 'In-memory trace buffer cleared.' };
   }
 }
-

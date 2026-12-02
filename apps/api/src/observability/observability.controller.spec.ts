@@ -25,6 +25,11 @@ describe('ObservabilityController', () => {
         telemetryEnabled: true,
         totalTracesRecorded: 10,
       }),
+      getMetrics: jest.fn().mockReturnValue({ totalTraces: 10, stageLatencies: [], featureUsage: [] }),
+      getSlos: jest.fn().mockReturnValue({ compliance: { allMet: true } }),
+      getAlerts: jest.fn().mockReturnValue({ costAnomalies: [], sloAlerts: [] }),
+      evaluateTrace: jest.fn().mockResolvedValue({ id: 'eval-1', score: 4 }),
+      getTraceEvaluations: jest.fn().mockResolvedValue([{ id: 'eval-1', score: 4 }]),
       clearTraces: jest.fn(),
     };
 
@@ -85,4 +90,16 @@ describe('ObservabilityController', () => {
     expect(clearRes.success).toBe(true);
   });
 
+  it('delegates metrics, slos, alerts and trace evaluations endpoints', async () => {
+    expect(controller.getMetrics().totalTraces).toBe(10);
+    expect(controller.getSlos().compliance.allMet).toBe(true);
+    expect(controller.getAlerts()).toEqual({ costAnomalies: [], sloAlerts: [] });
+
+    const created = await controller.evaluateTrace('trace-1', { score: 4 }, 'admin-1');
+    expect(created.score).toBe(4);
+    expect(mockService.evaluateTrace).toHaveBeenCalledWith('trace-1', { score: 4 }, 'admin-1');
+
+    const evals = await controller.getTraceEvaluations('trace-1');
+    expect(evals).toHaveLength(1);
+  });
 });

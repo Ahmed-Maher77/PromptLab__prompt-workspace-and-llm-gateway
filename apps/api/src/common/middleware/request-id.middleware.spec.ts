@@ -64,6 +64,29 @@ describe('requestIdHandler', () => {
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
     );
     expect(mockRes.setHeader).toHaveBeenCalledWith('x-request-id', mockReq.id);
+    expect(mockReq.traceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(mockRes.setHeader).toHaveBeenCalledWith('x-trace-id', mockReq.traceId);
     expect(nextFn).toHaveBeenCalled();
+  });
+
+  it('propagates traceId from W3C traceparent and x-user-action into AsyncLocalStorage', () => {
+    const { getTraceContext } = require('../../observability/trace-context');
+    mockReq.headers = {
+      traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+      'x-user-action': 'ui.prompt.run',
+    };
+
+    let insideContext: any;
+    requestIdHandler(mockReq as Request, mockRes as Response, () => {
+      insideContext = getTraceContext();
+    });
+
+    expect(mockReq.traceId).toBe('4bf92f3577b34da6a3ce929d0e0e4736');
+    expect(mockRes.setHeader).toHaveBeenCalledWith('x-trace-id', '4bf92f3577b34da6a3ce929d0e0e4736');
+    expect(insideContext).toMatchObject({
+      traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+      parentSpanId: '00f067aa0ba902b7',
+      userAction: 'ui.prompt.run',
+    });
   });
 });

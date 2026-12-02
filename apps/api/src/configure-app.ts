@@ -4,6 +4,7 @@ import { json, urlencoded } from 'express';
 import { AllExceptionsFilter } from './common/filters/http-exception.filter';
 import { ValidatedEnvironment } from './common/config/env.validation';
 import { requestIdHandler } from './common/middleware/request-id.middleware';
+import { requestLoggingHandler } from './common/middleware/request-logging.middleware';
 
 /**
  * Apply the full HTTP hardening pipeline to a NestJS application instance.
@@ -32,8 +33,9 @@ export function configureApp(app: INestApplication, envConfig: ValidatedEnvironm
     }
   }
 
-  // Request ID middleware so every incoming request and log line has req.id and x-request-id
+  // Request ID & trace correlation middleware, followed by structured request logging
   app.use(requestIdHandler);
+  app.use(requestLoggingHandler);
 
   // Security headers (X-Content-Type-Options, X-Frame-Options, HSTS, CSP, etc.)
   app.use(helmet());
