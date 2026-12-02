@@ -461,6 +461,26 @@
   align-items: center;
 }
 
+.input-controls-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.stream-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.message-streaming .message-bubble {
+  border-style: dashed;
+  border-color: var(--color-primary);
+}
+
 .input-estimate {
   font-size: 12px;
   color: var(--color-text-muted);

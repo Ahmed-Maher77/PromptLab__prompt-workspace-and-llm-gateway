@@ -653,4 +653,91 @@ describe('ConversationsComponent', () => {
     expect(component.chatError()).toBe('Database is down');
     expect(component.loadingDetail()).toBeFalse();
   });
+
+  it('streams assistant deltas over SSE when streamEnabled is toggled on', () => {
+    const stream$ = new Subject<any>();
+    mockConversationService.sendMessageStream = jasmine
+      .createSpy('sendMessageStream')
+      .and.returnValue(stream$.asObservable());
+
+    component.streamEnabled.set(true);
+    component.messageInput.set('Hello streaming');
+    component.sendMessage();
+
+    expect(mockConversationService.sendMessageStream).toHaveBeenCalledWith(
+      'c-1',
+      'Hello streaming',
+      jasmine.any(String),
+    );
+    expect(component.sendingMessage()).toBeTrue();
+
+    stream$.next({ type: 'delta', content: 'Chunk 1 ', ttftMs: 12 });
+    expect(component.streamingContent()).toBe('Chunk 1 ');
+    expect(component.streamingTtftMs()).toBe(12);
+
+    stream$.next({ type: 'done', result: { success: true, content: 'Chunk 1 ', ttftMs: 12 } });
+    expect(component.sendingMessage()).toBeFalse();
+    expect(component.streamingContent()).toBe('');
+    expect(component.messageInput()).toBe('');
+  });
+
+  describe('streaming error paths', () => {
+    let stream$: Subject<any>;
+
+    beforeEach(() => {
+      stream$ = new Subject<any>();
+      mockConversationService.sendMessageStream = jasmine
+        .createSpy('sendMessageStream')
+        .and.returnValue(stream$.asObservable());
+      component.streamEnabled.set(true);
+      component.messageInput.set('Keep this text');
+      component.sendMessage();
+      expect(component.sendingMessage()).toBeTrue();
+    });
+
+    it('clears the busy state, shows the error and keeps the input on an error event', () => {
+      stream$.next({ type: 'delta', content: 'partial' });
+      stream$.next({ type: 'error', error: { code: 'STREAM_ERROR', message: 'upstream exploded' } });
+
+      expect(component.sendingMessage()).toBeFalse();
+      expect(component.streamingContent()).toBe('');
+      expect(component.chatError()).toBe('upstream exploded');
+      expect(component.messageInput()).toBe('Keep this text');
+    });
+
+    it('keeps the input and rotates nothing when the stream is incomplete (unknown outcome)', () => {
+      const firstKey = (mockConversationService.sendMessageStream as jasmine.Spy).calls.mostRecent().args[2];
+      stream$.next({ type: 'error', error: { code: 'STREAM_INCOMPLETE', message: 'ended early' } });
+      expect(component.sendingMessage()).toBeFalse();
+      expect(component.messageInput()).toBe('Keep this text');
+
+      (mockConversationService.sendMessageStream as jasmine.Spy).and.returnValue(new Subject<any>().asObservable());
+      component.sendMessage();
+      expect((mockConversationService.sendMessageStream as jasmine.Spy).calls.mostRecent().args[2]).toBe(firstKey);
+    });
+
+    it('does not clear the input when the final done event reports a failed turn', () => {
+      stream$.next({ type: 'done', result: { success: false, errorMessage: 'provider failed' } });
+
+      expect(component.sendingMessage()).toBeFalse();
+      expect(component.chatError()).toBe('provider failed');
+      expect(component.messageInput()).toBe('Keep this text');
+    });
+
+    it('clears the busy state when the stream completes without any terminal event', () => {
+      stream$.complete();
+
+      expect(component.sendingMessage()).toBeFalse();
+      expect(component.chatError()).toBeTruthy();
+      expect(component.messageInput()).toBe('Keep this text');
+    });
+
+    it('maps a pre-stream 409 CONTEXT_BUDGET_EXCEEDED to the budget message and keeps the input', () => {
+      stream$.error({ status: 409, error: { code: 'CONTEXT_BUDGET_EXCEEDED' } });
+
+      expect(component.sendingMessage()).toBeFalse();
+      expect(component.chatError()).toContain('exceeds the conversation');
+      expect(component.messageInput()).toBe('Keep this text');
+    });
+  });
 });

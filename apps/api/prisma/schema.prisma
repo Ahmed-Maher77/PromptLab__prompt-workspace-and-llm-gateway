@@ -59,6 +59,22 @@ enum UsageOperation {
   conversation
   compaction
   gateway
+  batch
+}
+
+enum ServiceApiKeyStatus {
+  active
+  rotated
+  revoked
+  expired
+}
+
+enum BatchJobStatus {
+  queued
+  running
+  completed
+  failed
+  cancelled
 }
 
 model User {
@@ -264,6 +280,10 @@ model UsageRecord {
   requestId        String    // idempotency key
   userId           String
   conversationId   String?
+  tenantId         String?
+  feature          String?
+  serviceName      String?
+  serviceKeyId     String?
   provider         String
   model            String
   inputTokens      Int       @default(0)
@@ -271,6 +291,10 @@ model UsageRecord {
   tokenUsageSource TokenUsageSource @default(estimated)
   reservedTokens   Int       @default(0)
   estimatedCost    Decimal?  @db.Decimal(14, 8)
+  latencyMs        Int?
+  traceId          String?
+  fallbackUsed     Boolean   @default(false)
+  deploymentId     String?
   status           UsageStatus @default(reserved)
   operation        UsageOperation?
   responseBody     Json?
@@ -284,5 +308,69 @@ model UsageRecord {
   @@index([conversationId])
   @@index([userId, createdAt])
   @@index([status, createdAt])
+  @@index([tenantId, createdAt])
+  @@index([feature, createdAt])
+  @@index([serviceKeyId, createdAt])
+  @@index([traceId])
   @@map("usage_records")
+}
+
+model TraceEvaluation {
+  id         String   @id @default(uuid())
+  traceId    String
+  evaluator  String
+  judgeModel String?
+  score      Float
+  maxScore   Float    @default(5)
+  rubric     String   @default("overall_quality")
+  reasoning  String?
+  dimensions Json?
+  createdBy  String?
+  createdAt  DateTime @default(now())
+
+  @@index([traceId, createdAt])
+  @@map("trace_evaluations")
+}
+
+model ServiceApiKey {
+  id            String              @id @default(uuid())
+  serviceName   String
+  tenantId      String              @default("default")
+  userId        String
+  role          UserRole            @default(user)
+  keyPrefix     String
+  keyHash       String              @unique
+  status        ServiceApiKeyStatus @default(active)
+  scopes        Json                @default("[]")
+  expiresAt     DateTime?
+  revokedAt     DateTime?
+  rotatedFromId String?
+  lastUsedAt    DateTime?
+  createdBy     String
+  createdAt     DateTime            @default(now())
+
+  @@index([serviceName, status])
+  @@index([tenantId])
+  @@map("service_api_keys")
+}
+
+model LlmBatchJob {
+  id             String         @id @default(uuid())
+  userId         String
+  tenantId       String         @default("default")
+  feature        String         @default("batch_processing")
+  status         BatchJobStatus @default(queued)
+  totalItems     Int
+  completedItems Int            @default(0)
+  failedItems    Int            @default(0)
+  items          Json
+  results        Json           @default("[]")
+  errorMessage   String?
+  createdAt      DateTime       @default(now())
+  startedAt      DateTime?
+  completedAt    DateTime?
+
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@map("llm_batch_jobs")
 }

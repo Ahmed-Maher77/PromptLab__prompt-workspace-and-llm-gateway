@@ -9,7 +9,12 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ProvidersService } from '../providers/providers.service';
 import { ModelCatalogService } from '../providers/model-catalog.service';
 import { TokenCounterService } from '../tokens/token-counter.service';
-import { LlmExecutionService } from '../llm/llm-execution.service';
+import {
+  LlmExecutionService,
+  LlmExecutionResult,
+  LlmStreamEvent,
+} from '../llm/llm-execution.service';
+import { detachedStream } from '../common/utils/detached-stream.util';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 import { SendMessageDto } from './dto/send-message.dto';
 import {
@@ -34,6 +39,23 @@ import {
   CompactionFallbackReason,
   parseCompactionOutput,
 } from './compaction-summary';
+import { compressPromptMessages } from './prompt-compressor';
+
+/** The conversation fields needed to persist a turn. */
+type TurnConversation = { id: string; model: string; provider: string };
+
+type PersistedTurnFields = {
+  userMessage?: ReturnType<typeof toApiMessage> | null;
+  assistantMessage?: ReturnType<typeof toApiMessage> | null;
+};
+
+/** Execution stream events, with the final `done` enriched by the persisted messages. */
+export type ConversationStreamEvent =
+  | Exclude<LlmStreamEvent, { type: 'done' }>
+  | {
+      type: 'done';
+      result: LlmExecutionResult & { ttftMs?: number } & PersistedTurnFields;
+    };
 
 @Injectable()
 export class ConversationsService {
@@ -340,20 +362,18 @@ export class ConversationsService {
   }
 
   /**
-   * Appends a user message, dispatches the assembled context to the model,
-   * and appends the assistant response with usage metadata.
+   * Validates the request, loads the conversation and assembles the model context.
+   * Shared by sendMessage and sendMessageStream so both reject (404 / 400 / 409
+   * CONTEXT_BUDGET_EXCEEDED) before any provider call or response header is flushed.
    */
-  async sendMessage(
-    id: string,
-    dto: SendMessageDto,
-    userId: string,
-    idempotencyKey?: string,
-  ) {
+  private async prepareTurn(id: string, dto: SendMessageDto, userId: string) {
     if (!dto.content || dto.content.trim().length === 0) {
       throw new BadRequestException('Message content cannot be empty.');
     }
 
+    const retrievalStart = new Date();
     const conv = await this.loadContextState(id, userId);
+    const retrievalEnd = new Date();
 
     // 1. Build assembled context payload including proposed current input via shared assembly
     const policy = await this.modelCatalog.getModelContextPolicy(conv.model);
@@ -368,15 +388,201 @@ export class ConversationsService {
       throw conflict('CONTEXT_BUDGET_EXCEEDED');
     }
 
-    const messagesPayload = inspection.assembledMessages.map((m) => ({
+    let messagesPayload = inspection.assembledMessages.map((m) => ({
       role: m.role,
       content: m.content,
     }));
+
+    const preSpans = [
+      {
+        name: 'retrieval.context',
+        stage: 'retrieval',
+        startTime: retrievalStart,
+        endTime: retrievalEnd,
+        status: 'ok' as const,
+        attributes: {
+          conversationId: conv.id,
+          messageCount: conv.messages.length,
+          hasActiveCheckpoint: Boolean(conv.activeCheckpoint),
+        },
+      },
+    ];
+
+    if (dto.compressPrompt) {
+      const compressStart = new Date();
+      const compressed = compressPromptMessages(messagesPayload, {
+        level: dto.compressionLevel ?? 'moderate',
+        targetMaxTokens: inspection.inputBudget,
+        tokenCounter: counter,
+      });
+      const compressEnd = new Date();
+      messagesPayload = compressed.messages;
+      preSpans.push({
+        name: 'compaction.compress',
+        stage: 'compaction',
+        startTime: compressStart,
+        endTime: compressEnd,
+        status: 'ok' as const,
+        attributes: {
+          originalTokens: compressed.originalTokens,
+          compressedTokens: compressed.compressedTokens,
+          tokensSaved: compressed.tokensSaved,
+          compressionRatio: compressed.compressionRatio,
+        } as any,
+      });
+    }
+
+    return { conv, messagesPayload, preSpans };
+  }
+
+  /** Loads both messages of a turn by requestId (replay / duplicate handling). */
+  private async findTurnByRequestId(conversationId: string, requestId: string) {
+    const turnMessages = await this.prisma.conversationMessage.findMany({
+      where: { conversationId, requestId },
+      orderBy: { sequenceNumber: 'asc' },
+    });
+    return {
+      userMessage: turnMessages.find((m) => m.role === 'user'),
+      assistantMessage: turnMessages.find((m) => m.role === 'assistant'),
+    };
+  }
+
+  /**
+   * Persists the user message of a failed turn (status 'failed'), allocating the
+   * sequence number atomically. A duplicate requestId resolves to the existing row.
+   */
+  private async persistFailedUserMessage(
+    conv: TurnConversation,
+    content: string,
+    requestId: string | undefined,
+  ): Promise<ConversationMessage> {
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const updatedConv = await tx.conversation.update({
+          where: { id: conv.id },
+          data: {
+            lastSequence: { increment: 1 },
+            updatedAt: new Date(),
+          },
+          select: { lastSequence: true },
+        });
+
+        return await tx.conversationMessage.create({
+          data: {
+            conversationId: conv.id,
+            requestId,
+            role: 'user',
+            content,
+            sequenceNumber: updatedConv.lastSequence,
+            status: 'failed',
+            inputTokens: this.tokenCounter.countText(content, conv.model, conv.provider).tokens,
+            tokenUsageSource: 'estimated',
+          },
+        });
+      });
+    } catch (error: any) {
+      if (this.isRequestIdUniqueViolation(error) && requestId) {
+        const existing = await this.prisma.conversationMessage.findFirst({
+          where: { conversationId: conv.id, requestId, role: 'user' },
+        });
+        if (existing) return existing;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Persists the user message and the assistant reply together atomically.
+   * A P2002 on the requestId unique constraint means a racing execution already
+   * persisted this turn, so the existing rows are returned.
+   */
+  private async persistCompleteTurn(
+    conv: TurnConversation,
+    content: string,
+    execution: {
+      requestId?: string;
+      content?: string;
+      usage?: { promptTokens?: number; completionTokens?: number; source?: string };
+    },
+  ): Promise<{ userMessage: ConversationMessage; assistantMessage: ConversationMessage }> {
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const updatedConv = await tx.conversation.update({
+          where: { id: conv.id },
+          data: {
+            lastSequence: { increment: 2 },
+            updatedAt: new Date(),
+          },
+          select: { lastSequence: true },
+        });
+
+        const assistantSeq = updatedConv.lastSequence;
+        const userSeq = assistantSeq - 1;
+
+        const uMsg = await tx.conversationMessage.create({
+          data: {
+            conversationId: conv.id,
+            requestId: execution.requestId,
+            role: 'user',
+            content,
+            sequenceNumber: userSeq,
+            status: 'complete',
+            inputTokens: this.tokenCounter.countText(content, conv.model, conv.provider).tokens,
+            tokenUsageSource: 'estimated',
+          },
+        });
+
+        const aMsg = await tx.conversationMessage.create({
+          data: {
+            conversationId: conv.id,
+            requestId: execution.requestId,
+            role: 'assistant',
+            content: execution.content || '',
+            sequenceNumber: assistantSeq,
+            status: 'complete',
+            inputTokens:
+              execution.usage?.promptTokens ||
+              this.tokenCounter.countText(content, conv.model, conv.provider).tokens,
+            outputTokens:
+              execution.usage?.completionTokens ||
+              this.tokenCounter.countText(execution.content || '', conv.model, conv.provider).tokens,
+            tokenUsageSource: fromApiTokenUsageSource(
+              (execution.usage?.source as any) || 'provider-reported',
+            ),
+          },
+        });
+
+        return { userMessage: uMsg, assistantMessage: aMsg };
+      });
+    } catch (error: any) {
+      // Treat P2002 unique constraint violation as already persisted by a racing execution ONLY if target is requestId
+      if (this.isRequestIdUniqueViolation(error) && execution.requestId) {
+        const existing = await this.findTurnByRequestId(conv.id, execution.requestId);
+        if (existing.userMessage && existing.assistantMessage) {
+          return { userMessage: existing.userMessage, assistantMessage: existing.assistantMessage };
+        }
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Appends a user message, dispatches the assembled context to the model,
+   * and appends the assistant response with usage metadata.
+   */
+  async sendMessage(
+    id: string,
+    dto: SendMessageDto,
+    userId: string,
+    idempotencyKey?: string,
+  ) {
+    const { conv, messagesPayload, preSpans } = await this.prepareTurn(id, dto, userId);
 
     // 2. Dispatch to model gateway via centralized LlmExecutionService
     const execution = await this.llmExecutionService.execute({
       userId: conv.ownerId,
       operation: 'conversation.turn',
+      feature: 'conversations',
       model: conv.model,
       provider: conv.provider,
       name: `Conversation Turn (${conv.model})`,
@@ -385,6 +591,8 @@ export class ConversationsService {
       temperature: 0.7,
       maxTokens: 1024,
       idempotencyKey,
+      useSemanticCache: dto.useSemanticCache,
+      preSpans,
     });
 
     // 3. Handle Replay:
@@ -393,16 +601,8 @@ export class ConversationsService {
     // or 409 IDEMPOTENCY_RESULT_UNAVAILABLE if the usage record is reconciled but messages are missing after a 30s grace period.
     if (execution.isReplay) {
       if (execution.requestId) {
-        const turnMessages = await this.prisma.conversationMessage.findMany({
-          where: {
-            conversationId: conv.id,
-            requestId: execution.requestId,
-          },
-          orderBy: { sequenceNumber: 'asc' },
-        });
-
-        const userMsg = turnMessages.find((m) => m.role === 'user');
-        const assistantMsg = turnMessages.find((m) => m.role === 'assistant');
+        const { userMessage: userMsg, assistantMessage: assistantMsg } =
+          await this.findTurnByRequestId(conv.id, execution.requestId);
 
         if (userMsg && assistantMsg) {
           return {
@@ -437,50 +637,11 @@ export class ConversationsService {
     }
 
     if (!execution.success) {
-      // Create user message marked as 'failed' if provider failed, allocating sequence number atomically
-      let userMessage: ConversationMessage;
-      try {
-        userMessage = await this.prisma.$transaction(async (tx) => {
-          const updatedConv = await tx.conversation.update({
-            where: { id: conv.id },
-            data: {
-              lastSequence: { increment: 1 },
-              updatedAt: new Date(),
-            },
-            select: { lastSequence: true },
-          });
-
-          return await tx.conversationMessage.create({
-            data: {
-              conversationId: conv.id,
-              requestId: execution.requestId,
-              role: 'user',
-              content: dto.content.trim(),
-              sequenceNumber: updatedConv.lastSequence,
-              status: 'failed',
-              inputTokens: this.tokenCounter.countText(dto.content, conv.model, conv.provider).tokens,
-              tokenUsageSource: 'estimated',
-            },
-          });
-        });
-      } catch (error: any) {
-        if (this.isRequestIdUniqueViolation(error) && execution.requestId) {
-          const existing = await this.prisma.conversationMessage.findFirst({
-            where: {
-              conversationId: conv.id,
-              requestId: execution.requestId,
-              role: 'user',
-            },
-          });
-          if (existing) {
-            userMessage = existing;
-          } else {
-            throw error;
-          }
-        } else {
-          throw error;
-        }
-      }
+      const userMessage = await this.persistFailedUserMessage(
+        conv,
+        dto.content.trim(),
+        execution.requestId,
+      );
 
       return {
         success: false,
@@ -494,77 +655,11 @@ export class ConversationsService {
     }
 
     // 4. Persist user message and assistant response together atomically in transaction
-    let userMessage: ConversationMessage;
-    let assistantMessage: ConversationMessage;
-
-    try {
-      const persistedTurn = await this.prisma.$transaction(async (tx) => {
-        const updatedConv = await tx.conversation.update({
-          where: { id: conv.id },
-          data: {
-            lastSequence: { increment: 2 },
-            updatedAt: new Date(),
-          },
-          select: { lastSequence: true },
-        });
-
-        const assistantSeq = updatedConv.lastSequence;
-        const userSeq = assistantSeq - 1;
-
-        const uMsg = await tx.conversationMessage.create({
-          data: {
-            conversationId: conv.id,
-            requestId: execution.requestId,
-            role: 'user',
-            content: dto.content.trim(),
-            sequenceNumber: userSeq,
-            status: 'complete',
-            inputTokens: this.tokenCounter.countText(dto.content, conv.model, conv.provider).tokens,
-            tokenUsageSource: 'estimated',
-          },
-        });
-
-        const aMsg = await tx.conversationMessage.create({
-          data: {
-            conversationId: conv.id,
-            requestId: execution.requestId,
-            role: 'assistant',
-            content: execution.content || '',
-            sequenceNumber: assistantSeq,
-            status: 'complete',
-            inputTokens: execution.usage?.promptTokens || this.tokenCounter.countText(dto.content, conv.model, conv.provider).tokens,
-            outputTokens: execution.usage?.completionTokens || this.tokenCounter.countText(execution.content || '', conv.model, conv.provider).tokens,
-            tokenUsageSource: fromApiTokenUsageSource(execution.usage?.source || 'provider-reported'),
-          },
-        });
-
-        return { userMessage: uMsg, assistantMessage: aMsg };
-      });
-
-      userMessage = persistedTurn.userMessage;
-      assistantMessage = persistedTurn.assistantMessage;
-    } catch (error: any) {
-      // Treat P2002 unique constraint violation as already persisted by a racing execution ONLY if target is requestId
-      if (this.isRequestIdUniqueViolation(error) && execution.requestId) {
-        const turnMessages = await this.prisma.conversationMessage.findMany({
-          where: {
-            conversationId: conv.id,
-            requestId: execution.requestId,
-          },
-          orderBy: { sequenceNumber: 'asc' },
-        });
-        const uMsg = turnMessages.find((m) => m.role === 'user');
-        const aMsg = turnMessages.find((m) => m.role === 'assistant');
-        if (uMsg && aMsg) {
-          userMessage = uMsg;
-          assistantMessage = aMsg;
-        } else {
-          throw error;
-        }
-      } else {
-        throw error;
-      }
-    }
+    const { userMessage, assistantMessage } = await this.persistCompleteTurn(
+      conv,
+      dto.content.trim(),
+      execution,
+    );
 
     return {
       success: true,
@@ -573,6 +668,105 @@ export class ConversationsService {
       latencyMs: execution.latencyMs,
       usage: execution.usage,
       traceId: execution.traceId,
+    };
+  }
+
+  /**
+   * Streams an assistant reply via LlmExecutionService.executeStream.
+   *
+   * The returned promise rejects (404 / 400 / 409 CONTEXT_BUDGET_EXCEEDED) BEFORE any
+   * stream exists, so the controller can still answer with a real 4xx status.
+   *
+   * Persistence happens inside a detached pump that drains the execution stream and
+   * stores the turn when the `done` event arrives, so the conversation is saved
+   * even if the consumer (client) stops reading or disconnects after the last delta.
+   */
+  async sendMessageStream(
+    id: string,
+    dto: SendMessageDto,
+    userId: string,
+    idempotencyKey?: string,
+    signal?: AbortSignal,
+  ): Promise<AsyncGenerator<ConversationStreamEvent>> {
+    const { conv, messagesPayload, preSpans } = await this.prepareTurn(id, dto, userId);
+
+    const source = this.llmExecutionService.executeStream({
+      userId: conv.ownerId,
+      operation: 'conversation.turn',
+      feature: 'conversations',
+      model: conv.model,
+      provider: conv.provider,
+      name: `Conversation Turn Stream (${conv.model})`,
+      conversationId: conv.id,
+      messages: messagesPayload,
+      temperature: 0.7,
+      maxTokens: 1024,
+      idempotencyKey,
+      useSemanticCache: dto.useSemanticCache,
+      preSpans,
+      signal,
+    });
+
+    return detachedStream<LlmStreamEvent, ConversationStreamEvent>(
+      source,
+      (ev) => this.persistStreamEvent(conv, dto.content.trim(), ev),
+      (err) => {
+        this.logger.error(`Streaming turn failed for conversation ${conv.id}: ${err?.message || err}`);
+        return {
+          type: 'error',
+          error: {
+            code: err?.response?.code || 'STREAM_ERROR',
+            message: err?.message || 'Streaming error',
+          },
+        };
+      },
+    );
+  }
+
+  /** Persists the turn when a terminal `done` event is produced; other events pass through. */
+  private async persistStreamEvent(
+    conv: TurnConversation,
+    content: string,
+    ev: LlmStreamEvent,
+  ): Promise<ConversationStreamEvent> {
+    if (ev.type !== 'done') return ev;
+    const result = ev.result;
+
+    if (result.isReplay) {
+      // Replayed stream: the turn was persisted by the original execution.
+      const existing = result.requestId
+        ? await this.findTurnByRequestId(conv.id, result.requestId)
+        : undefined;
+      return {
+        type: 'done',
+        result: {
+          ...result,
+          ...(existing?.userMessage && existing.assistantMessage
+            ? {
+                userMessage: toApiMessage(existing.userMessage),
+                assistantMessage: toApiMessage(existing.assistantMessage),
+              }
+            : {}),
+        },
+      };
+    }
+
+    if (!result.success) {
+      const userMessage = await this.persistFailedUserMessage(conv, content, result.requestId);
+      return {
+        type: 'done',
+        result: { ...result, userMessage: toApiMessage(userMessage), assistantMessage: null },
+      };
+    }
+
+    const persisted = await this.persistCompleteTurn(conv, content, result);
+    return {
+      type: 'done',
+      result: {
+        ...result,
+        userMessage: toApiMessage(persisted.userMessage),
+        assistantMessage: toApiMessage(persisted.assistantMessage),
+      },
     };
   }
 
@@ -607,7 +801,9 @@ export class ConversationsService {
     userId: string,
     idempotencyKey?: string,
   ) {
+    const retrievalStart = new Date();
     const conv = await this.findOne(id, userId);
+    const retrievalEnd = new Date();
     const nonSystemMessages = conv.messages.filter(
       (m) =>
         !(m.role === 'system' && m.sequenceNumber === 1) &&
@@ -664,6 +860,7 @@ export class ConversationsService {
     const llmResult = await this.llmExecutionService.execute({
       userId: conv.ownerId,
       operation: 'compaction.preview',
+      feature: 'context_compaction',
       model: conv.model,
       provider: conv.provider,
       name: `Compaction Summarization (${conv.model})`,
@@ -674,6 +871,24 @@ export class ConversationsService {
       responseFormat: { type: 'json_object' },
       metadata: { targetSeq },
       idempotencyKey,
+      preSpans: [
+        {
+          name: 'retrieval.context',
+          stage: 'retrieval',
+          startTime: retrievalStart,
+          endTime: retrievalEnd,
+          status: 'ok',
+          attributes: { conversationId: conv.id, messageCount: conv.messages.length },
+        },
+        {
+          name: 'compaction.prepare',
+          stage: 'compaction',
+          startTime: retrievalEnd,
+          endTime: new Date(),
+          status: 'ok',
+          attributes: { messagesToCompact: messagesToCompact.length, estimatedTokensBefore },
+        },
+      ],
     });
 
     let compaction = llmResult.success ? parseCompactionOutput(llmResult.content) : null;
@@ -830,11 +1045,42 @@ export class ConversationsService {
   }
 
   /**
+   * Previews prompt compression over assembled conversation context before sending to the gateway.
+   */
+  async previewPromptCompression(
+    id: string,
+    userId: string,
+    proposedInput?: string,
+    level: 'light' | 'moderate' | 'aggressive' = 'moderate',
+  ) {
+    const conv = await this.loadContextState(id, userId);
+    const policy = await this.modelCatalog.getModelContextPolicy(conv.model);
+    const counter = this.tokenCounter.createCounter(conv.model, conv.provider);
+    const inspection = assembleConversationContext(conv, proposedInput?.trim(), policy, counter);
+    const messagesPayload = inspection.assembledMessages.map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+    const compressed = compressPromptMessages(messagesPayload, {
+      level,
+      targetMaxTokens: inspection.inputBudget,
+      tokenCounter: counter,
+    });
+    return {
+      conversationId: conv.id,
+      level,
+      ...compressed,
+    };
+  }
+
+  /**
    * Resumes conversation from a selected checkpoint.
    * Confirms active checkpoint, persists activeCheckpointId, and provides context inspection.
    */
   async resume(id: string, checkpointId: string | undefined, userId: string) {
+    const retrievalStart = new Date();
     const conv = await this.findOne(id, userId);
+    const retrievalEnd = new Date();
 
     let targetCheckpoint = conv.activeCheckpoint;
     let targetCheckpointId: string | null = null;

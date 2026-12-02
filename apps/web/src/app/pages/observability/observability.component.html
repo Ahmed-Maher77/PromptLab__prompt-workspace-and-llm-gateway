@@ -112,6 +112,106 @@
     </div>
   }
 
+  <!-- Pipeline Stage Latency (p50 / p95), Per-Feature Token Usage & SLO Health -->
+  @if (metrics) {
+    <section class="ops-metrics-grid" aria-label="Pipeline stage latencies and feature usage">
+      <div class="ops-panel">
+        <div class="ops-panel-header">
+          <h2 class="ops-panel-title">Pipeline Stage Latency (p50 / p95)</h2>
+          <span
+            class="badge"
+            [ngClass]="metrics.sloStatus.compliance.allMet ? 'badge-success' : 'badge-warning'"
+          >
+            {{ metrics.sloStatus.compliance.allMet ? 'SLOs Healthy' : 'SLO Breach' }}
+          </span>
+        </div>
+        <div class="slo-summary-row">
+          <span class="mono small">
+            E2E p50: {{ metrics.sloStatus.observed.p50LatencyMs ?? '—' }}ms
+            (target &le; {{ metrics.sloStatus.targets.p50LatencyMs }}ms)
+          </span>
+          <span class="mono small">
+            E2E p95: {{ metrics.sloStatus.observed.p95LatencyMs ?? '—' }}ms
+            (target &le; {{ metrics.sloStatus.targets.p95LatencyMs }}ms)
+          </span>
+          <span class="mono small">
+            Availability: {{ (metrics.sloStatus.observed.availability * 100).toFixed(2) }}%
+          </span>
+        </div>
+        @if (metrics.stageLatencies.length > 0) {
+          <table class="data-table compact-table">
+            <thead>
+              <tr>
+                <th>Stage</th>
+                <th>Count</th>
+                <th>p50</th>
+                <th>p95</th>
+                <th>Errors</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (stage of metrics.stageLatencies; track stage.stage) {
+                <tr>
+                  <td class="mono">{{ stage.stage }}</td>
+                  <td class="mono">{{ stage.count }}</td>
+                  <td class="mono">{{ stage.p50Ms }}ms</td>
+                  <td class="mono">{{ stage.p95Ms }}ms</td>
+                  <td class="mono">{{ stage.errorCount }}</td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        } @else {
+          <p class="text-muted small">Run a model call to populate per-stage latencies.</p>
+        }
+      </div>
+
+      <div class="ops-panel">
+        <div class="ops-panel-header">
+          <h2 class="ops-panel-title">Per-Feature Token Usage &amp; Alerts</h2>
+          <span class="small text-muted">
+            {{ (alerts?.costAnomalies?.length || 0) + (alerts?.sloAlerts?.length || 0) }} active alerts
+          </span>
+        </div>
+        @if (metrics.featureUsage.length > 0) {
+          <table class="data-table compact-table">
+            <thead>
+              <tr>
+                <th>Feature</th>
+                <th>Traces</th>
+                <th>Tokens</th>
+                <th>Est. Cost</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (feat of metrics.featureUsage; track feat.feature) {
+                <tr>
+                  <td class="mono">{{ feat.feature }}</td>
+                  <td class="mono">{{ feat.traceCount }}</td>
+                  <td class="mono">{{ feat.totalTokens }}</td>
+                  <td class="mono">{{ formatCost(feat.estimatedCostUsd) }}</td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        } @else {
+          <p class="text-muted small">No feature usage recorded yet.</p>
+        }
+
+        @if ((alerts?.costAnomalies?.length || 0) + (alerts?.sloAlerts?.length || 0) > 0) {
+          <div class="ops-alerts-list">
+            @for (a of alerts?.costAnomalies || []; track a.id) {
+              <div class="ops-alert-item">{{ a.message }}</div>
+            }
+            @for (s of alerts?.sloAlerts || []; track s.id) {
+              <div class="ops-alert-item">{{ s.message }}</div>
+            }
+          </div>
+        }
+      </div>
+    </section>
+  }
+
   <!-- Filters Toolbar (Borderless inline controls) -->
   <div class="filter-toolbar">
     <div class="form-group filter-item">
@@ -141,6 +241,8 @@
         <option value="playground.execute">Playground Execution</option>
         <option value="comparison.slot">Comparison Slot Run</option>
         <option value="conversation.turn">Conversation Turn</option>
+        <option value="compaction.preview">Compaction Preview</option>
+        <option value="batch.item">Batch Job Item</option>
         <option value="gateway.request">Direct Gateway Request</option>
       </select>
     </div>
@@ -257,8 +359,8 @@
                     }}</span>
                   </td>
                   <td class="mono">{{ formatCost(trace.estimatedCost) }}</td>
-                  <td class="mono trace-id-col" title="{{ trace.id }}">
-                    {{ trace.id.substring(0, 12) }}…
+                  <td class="mono trace-id-col" title="{{ trace.traceId }}">
+                    {{ trace.traceId.substring(0, 12) }}…
                   </td>
                   <td>
                     <button
@@ -288,8 +390,8 @@
         <div class="drawer-header">
           <div class="drawer-title-group">
             <h3 class="drawer-title" id="trace-drawer-title">Trace Details</h3>
-            <span class="mono text-muted drawer-subtitle">{{
-              selectedTrace.id
+            <span class="mono text-muted drawer-subtitle" title="Trace record {{ selectedTrace.id }}">{{
+              selectedTrace.traceId
             }}</span>
           </div>
           <button
@@ -359,14 +461,14 @@
               <div class="copy-box">
                 <span class="mono traceparent-text">{{
                   selectedTrace.metadata["traceparent"] ||
-                    "00-" + selectedTrace.id + "-...-01"
+                    "00-" + selectedTrace.traceId + "-...-01"
                 }}</span>
                 <button
                   class="btn btn-xs btn-ghost copy-btn"
                   (click)="
                     copyToClipboard(
                       selectedTrace.metadata['traceparent']?.toString() ||
-                        selectedTrace.id,
+                        selectedTrace.traceId,
                       'tp'
                     )
                   "
@@ -383,6 +485,21 @@
                 Error Code: {{ selectedTrace.errorCode || "UNKNOWN_ERROR" }}
               </div>
               <div class="error-msg">{{ selectedTrace.errorMessage }}</div>
+            </div>
+          }
+          <!-- LLM-as-Judge Quality Evaluations -->
+          @if (selectedTrace.evaluations && selectedTrace.evaluations.length > 0) {
+            <div class="evaluations-box">
+              <h4 class="section-title">Quality Evaluations ({{ selectedTrace.evaluations.length }})</h4>
+              @for (ev of selectedTrace.evaluations; track ev.id) {
+                <div class="eval-item">
+                  <span class="badge badge-info">{{ ev.rubric }}: {{ ev.score }}/{{ ev.maxScore }}</span>
+                  <span class="mono small">{{ ev.evaluator }}</span>
+                  @if (ev.reasoning) {
+                    <div class="small text-muted">{{ ev.reasoning }}</div>
+                  }
+                </div>
+              }
             </div>
           }
           <!-- Waterfall / Spans Section -->

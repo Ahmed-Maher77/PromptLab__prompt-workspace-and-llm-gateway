@@ -402,4 +402,199 @@ describe('ProvidersService', () => {
       expect(service.getGatewayUrl()).toBe('http://127.0.0.1:4000');
     });
   });
+
+  describe('Same-model deployment fallback (ADR-020)', () => {
+    it('fails over to secondary same-model deployment on 503 and exposes fallback metadata', async () => {
+      mockAppConfig.LITELLM_GATEWAY_URL = 'http://primary-gw:4000';
+      (mockAppConfig as any).LITELLM_FALLBACK_GATEWAY_URLS = ['http://fallback-gw:4000'];
+
+      const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+      const fetchSpy = jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 503,
+          text: jest.fn().mockResolvedValueOnce('Service Unavailable'),
+        } as unknown as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          headers: { get: () => null },
+          json: jest.fn().mockResolvedValueOnce({
+            choices: [{ message: { content: 'Recovered from fallback' } }],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            model: 'gpt-4o-mini',
+          }),
+        } as unknown as Response);
+
+      const res = await service.executeChatCompletion({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hi' }],
+        requestId: 'req-fb-1',
+        traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.model).toBe('gpt-4o-mini'); // never switches model
+      expect(res.content).toBe('Recovered from fallback');
+      expect(res.fallback).toEqual({
+        used: true,
+        primaryDeployment: 'http://primary-gw:4000',
+        activeDeployment: 'http://fallback-gw:4000',
+        attempts: 2,
+        primaryErrorType: 'provider_error',
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(fetchSpy.mock.calls[1][0]).toBe('http://fallback-gw:4000/v1/chat/completions');
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Same-model failover'));
+    });
+
+    it('never fails over on non-retryable errors such as 400 invalid_request or 401 auth', async () => {
+      mockAppConfig.LITELLM_GATEWAY_URL = 'http://primary-gw:4000';
+      (mockAppConfig as any).LITELLM_FALLBACK_GATEWAY_URLS = ['http://fallback-gw:4000'];
+
+      const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        text: jest.fn().mockResolvedValueOnce(JSON.stringify({ error: { message: 'bad param' } })),
+      } as unknown as Response);
+
+      const res = await service.executeChatCompletion({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hi' }],
+      });
+
+      expect(res.success).toBe(false);
+      expect(res.errorType).toBe('invalid_request');
+      expect(res.fallback?.used).toBe(false);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('streams SSE delta chunks and final usage/TTFT from executeChatCompletionStream', async () => {
+      const encoder = new TextEncoder();
+      const chunks = [
+        'data: {"model":"gpt-4o-mini","choices":[{"delta":{"content":"Hello "}}]}\n\n',
+        'data: {"model":"gpt-4o-mini","choices":[{"delta":{"content":"world"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n',
+        'data: [DONE]\n\n',
+      ];
+      let idx = 0;
+      const body = {
+        getReader: () => ({
+          read: async () =>
+            idx < chunks.length
+              ? { done: false, value: encoder.encode(chunks[idx++]) }
+              : { done: true, value: undefined },
+        }),
+      };
+
+      jest.spyOn(global, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        headers: {
+          get: (h: string) => (h.toLowerCase() === 'content-type' ? 'text/event-stream' : null),
+        },
+        body,
+      } as unknown as Response);
+
+      const events: any[] = [];
+      for await (const ev of service.executeChatCompletionStream({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hi' }],
+      })) {
+        events.push(ev);
+      }
+
+      const deltas = events.filter((e) => e.type === 'delta').map((e) => e.content);
+      expect(deltas).toEqual(['Hello ', 'world']);
+      const doneEv = events.find((e) => e.type === 'done');
+      expect(doneEv?.result.success).toBe(true);
+      expect(doneEv?.result.content).toBe('Hello world');
+      expect(doneEv?.result.usage?.totalTokens).toBe(12);
+    });
+    const streamResponse = (chunks: string[]) => {
+      const encoder = new TextEncoder();
+      let idx = 0;
+      return {
+        ok: true,
+        headers: {
+          get: (h: string) => (h.toLowerCase() === 'content-type' ? 'text/event-stream' : null),
+        },
+        body: {
+          getReader: () => ({
+            read: async () =>
+              idx < chunks.length
+                ? { done: false, value: encoder.encode(chunks[idx++]) }
+                : { done: true, value: undefined },
+          }),
+        },
+      } as unknown as Response;
+    };
+    const collect = async () => {
+      const events: any[] = [];
+      for await (const ev of service.executeChatCompletionStream({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hi' }],
+      })) {
+        events.push(ev);
+      }
+      return events;
+    };
+
+    it('treats a stream that ends without [DONE] or finish_reason as failed', async () => {
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          streamResponse(['data: {"choices":[{"delta":{"content":"partial"}}]}\n\n']),
+        );
+      const events = await collect();
+      const done = events.find((e) => e.type === 'done');
+      expect(done.result.success).toBe(false);
+      expect(done.result.errorType).toBe('provider_error');
+      expect(done.result.errorMessage).toContain('ended before completion');
+    });
+
+    it('accepts a finish_reason as completion and a trailing unterminated [DONE] line', async () => {
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          streamResponse(['data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n']),
+        );
+      expect((await collect()).find((e) => e.type === 'done').result.success).toBe(true);
+
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          streamResponse(['data: {"choices":[{"delta":{"content":"ok"}}]}\n\n', 'data: [DONE]']),
+        );
+      expect((await collect()).find((e) => e.type === 'done').result.success).toBe(true);
+    });
+
+    it('surfaces in-band error chunks as a failed result', async () => {
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          streamResponse([
+            'data: {"choices":[{"delta":{"content":"par"}}]}\n\n',
+            'data: {"error":{"message":"upstream exploded"}}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        );
+      const done = (await collect()).find((e) => e.type === 'done');
+      expect(done.result.success).toBe(false);
+      expect(done.result.errorMessage).toContain('upstream exploded');
+    });
+
+    it('logs malformed chunks instead of silently ignoring them', async () => {
+      const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          streamResponse([
+            'data: {not json}\n\n',
+            'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+          ]),
+        );
+      const done = (await collect()).find((e) => e.type === 'done');
+      expect(done.result.success).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Malformed SSE chunk'));
+    });
+  });
 });

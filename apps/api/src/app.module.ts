@@ -18,6 +18,7 @@ import { TokensModule } from './tokens/tokens.module';
 import { ScheduleModule } from '@nestjs/schedule';
 import { JwtModule } from '@nestjs/jwt';
 import { AuthConfigModule } from './common/config/auth-config.module';
+import { ApiKeysModule } from './api-keys/api-keys.module';
 import { validateEnvironment } from './common/config/env.validation';
 import { IpThrottlerGuard } from './common/guards/ip-throttler.guard';
 import { UserThrottlerGuard } from './common/guards/user-throttler.guard';
@@ -42,6 +43,7 @@ import { RolesGuard } from './common/guards/roles.guard';
       global: true,
     }),
     AuthConfigModule,
+    ApiKeysModule,
     // Per-IP rate limiting (default 60/min, burst 20/s) and named per-user rate limiting (user 60/min)
     ThrottlerModule.forRoot([
       {

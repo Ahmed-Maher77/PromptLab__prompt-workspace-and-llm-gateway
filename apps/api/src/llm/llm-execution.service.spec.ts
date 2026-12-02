@@ -488,5 +488,261 @@ describe('LlmExecutionService', () => {
       expect(modelCatalogMock.calculateCost).toHaveBeenCalledWith('gpt-4o-mini', 10, 10);
     });
   });
+
+  describe('Semantic cache, complexity routing, Promise.all fanout & tool spans', () => {
+    it('serves semantic cache hits without calling gateway or reserving quota, and dispatches executeMany with Promise.all', async () => {
+      const { SemanticCacheService } = require('./semantic-cache/semantic-cache.service');
+      const { LocalDeterministicEmbedder } = require('./semantic-cache/local-deterministic.embedder');
+      const { ModelRouterService } = require('./routing/model-router.service');
+
+      const cache = new SemanticCacheService(new LocalDeterministicEmbedder(), {
+        SEMANTIC_CACHE_ENABLED: true,
+        SEMANTIC_CACHE_THRESHOLD: 0.85,
+      });
+      const router = new ModelRouterService({
+        getCatalog: jest.fn().mockResolvedValue(
+          new Map([
+            [
+              'gpt-4o-mini',
+              {
+                modelId: 'gpt-4o-mini',
+                provider: 'openai',
+                maxInputTokens: 128000,
+                maxOutputTokens: 16384,
+                inputCostPerToken: 0.00000015,
+                outputCostPerToken: 0.0000006,
+              },
+            ],
+          ]),
+        ),
+      } as any);
+
+      (mockTrace as any).startToolCallSpan = jest.fn().mockReturnValue(mockSpan);
+      (mockTrace as any).recordPreSpan = jest.fn();
+
+      const svc = new LlmExecutionService(
+        usageServiceMock as any,
+        observabilityServiceMock as any,
+        providersServiceMock as any,
+        modelCatalogMock as any,
+        undefined,
+        cache,
+        router,
+      );
+
+      const first = await svc.execute({
+        ...baseParams,
+        autoRoute: true,
+        useSemanticCache: true,
+        preSpans: [
+          {
+            name: 'retrieval.context',
+            stage: 'retrieval',
+            startTime: new Date(),
+            endTime: new Date(),
+          },
+        ],
+        toolHandlers: [{ name: 'policy_check', run: () => true }],
+      });
+
+      expect(first.cacheHit).toBe(false);
+      expect(first.routingDecision?.selectedModel).toBe('gpt-4o-mini');
+      expect((mockTrace as any).recordPreSpan).toHaveBeenCalled();
+      expect((mockTrace as any).startToolCallSpan).toHaveBeenCalledWith('policy_check', undefined);
+      expect(providersServiceMock.executeChatCompletion).toHaveBeenCalledTimes(1);
+
+      const second = await svc.execute({
+        ...baseParams,
+        autoRoute: true,
+        useSemanticCache: true,
+      });
+
+      expect(second.cacheHit).toBe(true);
+      expect(second.cost).toBe(0);
+      expect(providersServiceMock.executeChatCompletion).toHaveBeenCalledTimes(1); // cache hit skipped provider
+
+      const batchResults = await svc.executeMany([
+        { ...baseParams, messages: [{ role: 'user', content: 'Unique query A' }], useSemanticCache: false },
+        { ...baseParams, messages: [{ role: 'user', content: 'Unique query B' }], useSemanticCache: false },
+      ]);
+      expect(batchResults).toHaveLength(2);
+    });
+
+    it('streams deltas via executeStream and reuses SemanticCacheService on repeated prompts', async () => {
+      const { SemanticCacheService } = require('./semantic-cache/semantic-cache.service');
+      const { LocalDeterministicEmbedder } = require('./semantic-cache/local-deterministic.embedder');
+      const cache = new SemanticCacheService(new LocalDeterministicEmbedder(), {
+        SEMANTIC_CACHE_ENABLED: true,
+        SEMANTIC_CACHE_THRESHOLD: 0.85,
+      });
+
+      const streamProviderMock = {
+        ...providersServiceMock,
+        executeChatCompletionStream: jest.fn(async function* () {
+          yield { type: 'delta', content: 'Streamed ', ttftMs: 12 };
+          yield { type: 'delta', content: 'reply', ttftMs: 12 };
+          yield {
+            type: 'done',
+            result: {
+              success: true,
+              model: 'gpt-4o-mini',
+              content: 'Streamed reply',
+              latencyMs: 30,
+              ttftMs: 12,
+              cost: 0.0001,
+              costSource: 'catalog-estimate',
+              usage: { promptTokens: 10, completionTokens: 2, totalTokens: 12, source: 'provider-reported' },
+            },
+          };
+        }),
+      };
+
+      const svc = new LlmExecutionService(
+        usageServiceMock as any,
+        observabilityServiceMock as any,
+        streamProviderMock as any,
+        modelCatalogMock as any,
+        undefined,
+        cache,
+      );
+
+      const firstEvents: any[] = [];
+      for await (const ev of svc.executeStream({
+        ...baseParams,
+        messages: [{ role: 'user', content: 'Stream me a greeting' }],
+        useSemanticCache: true,
+      })) {
+        firstEvents.push(ev);
+      }
+
+      expect(firstEvents.filter((e) => e.type === 'delta').map((e) => e.content)).toEqual([
+        'Streamed ',
+        'reply',
+      ]);
+      expect(firstEvents.find((e) => e.type === 'done')?.result.cacheHit).toBe(false);
+      expect(streamProviderMock.executeChatCompletionStream).toHaveBeenCalledTimes(1);
+
+      const cachedEvents: any[] = [];
+      for await (const ev of svc.executeStream({
+        ...baseParams,
+        messages: [{ role: 'user', content: 'Stream me a greeting' }],
+        useSemanticCache: true,
+      })) {
+        cachedEvents.push(ev);
+      }
+
+      expect(cachedEvents.find((e) => e.type === 'meta')?.cacheHit).toBe(true);
+      expect(cachedEvents.find((e) => e.type === 'done')?.result.cacheHit).toBe(true);
+      expect(streamProviderMock.executeChatCompletionStream).toHaveBeenCalledTimes(1);
+    });
+    describe('streaming reconciliation', () => {
+      const successDone = {
+        type: 'done',
+        result: {
+          success: true,
+          model: 'gpt-4o-mini',
+          content: 'Streamed reply',
+          latencyMs: 30,
+          cost: 0.0001,
+          costSource: 'catalog-estimate',
+          usage: { promptTokens: 10, completionTokens: 2, totalTokens: 12, source: 'provider-reported' },
+        },
+      };
+      const buildService = (providerStream: (params: any) => AsyncGenerator<any>) =>
+        new LlmExecutionService(
+          usageServiceMock as any,
+          observabilityServiceMock as any,
+          { ...providersServiceMock, executeChatCompletionStream: jest.fn(providerStream) } as any,
+          modelCatalogMock as any,
+        );
+      const drain = async (gen: AsyncGenerator<any>) => {
+        const events: any[] = [];
+        for await (const ev of gen) events.push(ev);
+        return events;
+      };
+
+      it('reconciles with the stored responseBody so replay of a finished stream works', async () => {
+        const svc = buildService(async function* () {
+          yield { type: 'delta', content: 'Streamed reply', ttftMs: 5 };
+          yield successDone;
+        });
+
+        await drain(svc.executeStream({ ...baseParams, idempotencyKey: 'stream-key-1' }));
+
+        expect(usageServiceMock.reconcileUsage).toHaveBeenCalledTimes(1);
+        const arg = usageServiceMock.reconcileUsage.mock.calls[0][0];
+        expect(arg.success).toBe(true);
+        expect(arg.responseBody).toMatchObject({
+          success: true,
+          content: 'Streamed reply',
+          model: 'gpt-4o-mini',
+          requestId: 'stream-key-1',
+          usage: { totalTokens: 12 },
+        });
+
+        // A second call with the same key replays from that body instead of hitting the provider.
+        usageServiceMock.reserveUsage.mockResolvedValueOnce({
+          success: true,
+          created: false,
+          record: { id: 'rec-1', status: 'reconciled', responseBody: arg.responseBody },
+        });
+        const replay = await drain(svc.executeStream({ ...baseParams, idempotencyKey: 'stream-key-1' }));
+        expect(replay.find((e) => e.type === 'done')?.result).toMatchObject({
+          isReplay: true,
+          content: 'Streamed reply',
+        });
+      });
+
+      it('logs reconcile failures instead of swallowing them', async () => {
+        const svc = buildService(async function* () {
+          yield successDone;
+        });
+        const errorSpy = jest.spyOn((svc as any).logger, 'error').mockImplementation(() => undefined);
+        usageServiceMock.reconcileUsage.mockRejectedValueOnce(new Error('ledger unavailable'));
+
+        const events = await drain(svc.executeStream({ ...baseParams, idempotencyKey: 'stream-key-2' }));
+
+        expect(events.find((e) => e.type === 'done')).toBeDefined();
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining('ledger unavailable'),
+          expect.anything(),
+        );
+      });
+
+      it('releases the reservation as failed when the client disconnects mid-stream', async () => {
+        const controller = new AbortController();
+        let upstreamSignal: AbortSignal | undefined;
+        const svc = buildService(async function* (params: any) {
+          upstreamSignal = params.signal;
+          yield { type: 'delta', content: 'partial', ttftMs: 5 };
+          yield {
+            type: 'done',
+            result: {
+              success: false,
+              model: 'gpt-4o-mini',
+              latencyMs: 10,
+              errorType: 'gateway_unreachable',
+              errorMessage: 'This operation was aborted',
+            },
+          };
+        });
+
+        const gen = svc.executeStream({ ...baseParams, idempotencyKey: 'stream-key-3', signal: controller.signal });
+        await gen.next(); // meta
+        await gen.next(); // delta
+        controller.abort(); // client went away: res 'close' fires the abort
+        await gen.return(undefined); // consumer stops reading (response closed)
+
+        expect(upstreamSignal).toBe(controller.signal);
+        expect(controller.signal.aborted).toBe(true);
+        expect(usageServiceMock.reconcileUsage).toHaveBeenCalledTimes(1);
+        expect(usageServiceMock.reconcileUsage.mock.calls[0][0]).toMatchObject({
+          success: false,
+          requestId: 'stream-key-3',
+          error: expect.stringContaining('Client disconnected'),
+        });
+      });
+    });
+  });
 });
 

@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { Prisma } from '@prisma/client';
 import { UsageService } from './usage.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { HttpException, HttpStatus, NotFoundException } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, NotFoundException } from '@nestjs/common';
 import { APP_CONFIG } from '../common/config/env.validation';
 import { ModelCatalogService } from '../providers/model-catalog.service';
 
@@ -1048,6 +1048,135 @@ describe('UsageService', () => {
       expect(first.operation).toBe('comparison');
       expect(second.estimatedCost).toBeNull();
       expect(second.operation).toBeNull();
+    });
+  });
+
+  describe('getCostAttribution & getEgressAudit', () => {
+    it('aggregates per-tenant, per-feature, and per-model cost attribution', async () => {
+      mockPrisma.usageRecord.findMany.mockResolvedValueOnce([
+        {
+          id: 'u-1',
+          requestId: 'req-1',
+          userId: 'user-1',
+          tenantId: 'acme',
+          feature: 'prompt_studio',
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          inputTokens: 100,
+          outputTokens: 50,
+          estimatedCost: new Prisma.Decimal('0.001'),
+          operation: 'playground',
+        },
+        {
+          id: 'u-2',
+          requestId: 'req-2',
+          userId: 'user-2',
+          tenantId: 'globex',
+          feature: 'conversations',
+          provider: 'anthropic',
+          model: 'claude-3-5-sonnet',
+          inputTokens: 200,
+          outputTokens: 100,
+          estimatedCost: new Prisma.Decimal('0.005'),
+          operation: 'conversation',
+        },
+      ]);
+
+      const report = await service.getCostAttribution({
+        callerUserId: 'admin-1',
+        callerRole: 'admin',
+      });
+
+      expect(report.totals).toEqual({
+        requests: 2,
+        inputTokens: 300,
+        outputTokens: 150,
+        totalTokens: 450,
+        estimatedCostUsd: 0.006,
+      });
+      expect(report.byTenant[0]).toMatchObject({ tenantId: 'globex', estimatedCostUsd: 0.005 });
+      expect(report.byFeature[0]).toMatchObject({ feature: 'conversations', totalTokens: 300 });
+      expect(report.truncated).toBe(false);
+    });
+
+    it('rejects invalid or inverted from/to dates with 400', async () => {
+      await expect(
+        service.getCostAttribution({ callerUserId: 'a', callerRole: 'admin', from: 'not-a-date' }),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.getCostAttribution({ callerUserId: 'a', callerRole: 'admin', to: '2026-13-45' }),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.getCostAttribution({
+          callerUserId: 'a',
+          callerRole: 'admin',
+          from: '2026-12-02',
+          to: '2026-12-01',
+        }),
+      ).rejects.toThrow(BadRequestException);
+      expect(mockPrisma.usageRecord.findMany).not.toHaveBeenCalled();
+    });
+
+    it('signals truncation when more than the record limit matched and aggregates only the limit', async () => {
+      const row = (i: number) => ({
+        id: `u-${i}`,
+        requestId: `req-${i}`,
+        userId: 'user-1',
+        tenantId: 'acme',
+        feature: 'f',
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        inputTokens: 1,
+        outputTokens: 1,
+        estimatedCost: new Prisma.Decimal('0'),
+        operation: 'op',
+      });
+      mockPrisma.usageRecord.findMany.mockResolvedValueOnce(Array.from({ length: 5001 }, (_, i) => row(i)));
+
+      const report = await service.getCostAttribution({ callerUserId: 'a', callerRole: 'admin' });
+
+      expect(report.truncated).toBe(true);
+      expect(report.recordLimit).toBe(5000);
+      expect(report.totals.requests).toBe(5000);
+      expect(mockPrisma.usageRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({ take: 5001 }));
+    });
+
+    it('returns egress audit entries with service, model, tokens, latency, requestId and fallback flag', async () => {
+      mockPrisma.usageRecord.findMany.mockResolvedValueOnce([
+        {
+          id: 'u-egress-1',
+          requestId: 'req-eg-1',
+          traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+          userId: 'svc-billing',
+          tenantId: 'acme',
+          serviceName: 'billing-worker',
+          serviceKeyId: 'key-1',
+          feature: 'batch_processing',
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          inputTokens: 40,
+          outputTokens: 20,
+          estimatedCost: new Prisma.Decimal('0.0002'),
+          latencyMs: 145,
+          status: 'reconciled',
+          fallbackUsed: true,
+          deploymentId: 'http://fallback-gw:4000',
+          createdAt: new Date('2026-12-02T00:00:00Z'),
+          reconciledAt: new Date('2026-12-02T00:00:01Z'),
+        },
+      ]);
+
+      const audit = await service.getEgressAudit({ serviceName: 'billing-worker' });
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        serviceName: 'billing-worker',
+        model: 'gpt-4o-mini',
+        totalTokens: 60,
+        latencyMs: 145,
+        requestId: 'req-eg-1',
+        fallbackUsed: true,
+        deploymentId: 'http://fallback-gw:4000',
+      });
     });
   });
 });

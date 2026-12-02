@@ -29,6 +29,8 @@
     "test:benchmark": "node --test scripts/benchmark/*.test.mjs",
     "benchmark": "node scripts/benchmark/run.mjs",
     "benchmark:sample": "node scripts/benchmark/simulate.mjs",
+    "benchmark:savings": "node scripts/benchmark/savings-report.mjs",
+    "benchmark:latency": "node scripts/benchmark/latency-before-after.mjs",
     "prisma:generate": "npm --workspace=@promptlab/api run prisma:generate",
     "prisma:push": "npm --workspace=@promptlab/api run prisma:push",
     "prisma:deploy": "npm --workspace=@promptlab/api run prisma:deploy",

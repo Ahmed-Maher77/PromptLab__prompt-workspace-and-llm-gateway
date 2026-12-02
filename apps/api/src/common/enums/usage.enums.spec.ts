@@ -45,6 +45,7 @@ describe('usage enum boundary helpers', () => {
     expect(toUsageOperation('conversation.turn')).toBe('conversation');
     expect(toUsageOperation('compaction.preview')).toBe('compaction');
     expect(toUsageOperation('gateway.request')).toBe('gateway');
+    expect(toUsageOperation('batch.item')).toBe('batch');
     expect(() => toUsageOperation('other.thing')).toThrow('Unknown LLM operation');
   });
 });

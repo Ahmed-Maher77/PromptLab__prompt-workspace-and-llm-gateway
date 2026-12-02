@@ -244,4 +244,117 @@ describe('ConversationService', () => {
     expect(resumeReq.request.method).toBe('POST');
     resumeReq.flush({ success: true, conversationId: 'c-1', message: 'Resumed' });
   });
+
+  it('parses SSE delta and done events from sendMessageStream', (done) => {
+    const encoder = new TextEncoder();
+    const sseChunks = [
+      'event: meta\ndata: {"type":"meta","traceId":"tr-1","requestId":"req-1","model":"gpt-4o-mini","cacheHit":false}\n\n',
+      'event: delta\ndata: {"type":"delta","content":"Hello ","ttftMs":15}\n\n',
+      'event: delta\ndata: {"type":"delta","content":"SSE"}\n\n',
+      'event: done\ndata: {"type":"done","result":{"success":true,"content":"Hello SSE","latencyMs":40,"ttftMs":15}}\n\n',
+    ];
+    let i = 0;
+    spyOn(window, 'fetch').and.resolveTo({
+      ok: true,
+      body: {
+        getReader: () => ({
+          read: async () =>
+            i < sseChunks.length
+              ? { done: false, value: encoder.encode(sseChunks[i++]) }
+              : { done: true, value: undefined },
+        }),
+      },
+    } as unknown as Response);
+
+    const events: any[] = [];
+    service.sendMessageStream('c-1', 'Hi stream').subscribe({
+      next: (ev) => events.push(ev),
+      complete: () => {
+        expect(events.filter((e) => e.type === 'delta').map((e) => e.content)).toEqual(['Hello ', 'SSE']);
+        expect(events.find((e) => e.type === 'done')?.result.ttftMs).toBe(15);
+        done();
+      },
+    });
+  });
+
+  describe('sendMessageStream error handling', () => {
+    const mockSseResponse = (chunks: string[]) => {
+      const encoder = new TextEncoder();
+      let i = 0;
+      return {
+        ok: true,
+        body: {
+          getReader: () => ({
+            read: async () =>
+              i < chunks.length
+                ? { done: false, value: encoder.encode(chunks[i++]) }
+                : { done: true, value: undefined },
+            cancel: async () => undefined,
+          }),
+        },
+      } as unknown as Response;
+    };
+    const collect = (): Promise<{ events: any[]; error?: any }> =>
+      new Promise((resolve) => {
+        const events: any[] = [];
+        service.sendMessageStream('c-1', 'Hi').subscribe({
+          next: (ev) => events.push(ev),
+          error: (error) => resolve({ events, error }),
+          complete: () => resolve({ events }),
+        });
+      });
+
+    it('forwards an error event and completes without a synthetic second error', async () => {
+      spyOn(window, 'fetch').and.resolveTo(
+        mockSseResponse([
+          'event: delta\ndata: {"type":"delta","content":"par"}\n\n',
+          'event: error\ndata: {"type":"error","error":{"code":"STREAM_ERROR","message":"upstream exploded"}}\n\n',
+          'event: end\ndata: [DONE]\n\n',
+        ]),
+      );
+
+      const { events, error } = await collect();
+
+      expect(error).toBeUndefined();
+      expect(events.map((e) => e.type)).toEqual(['delta', 'error']);
+      expect(events[1].error.message).toBe('upstream exploded');
+    });
+
+    it('emits a STREAM_INCOMPLETE error when the stream closes without done', async () => {
+      spyOn(window, 'fetch').and.resolveTo(
+        mockSseResponse(['event: delta\ndata: {"type":"delta","content":"par"}\n\n']),
+      );
+
+      const { events } = await collect();
+
+      expect(events.map((e) => e.type)).toEqual(['delta', 'error']);
+      expect(events[1].error.code).toBe('STREAM_INCOMPLETE');
+    });
+
+    it('does not add an error after a normal done event, even without a trailing newline', async () => {
+      spyOn(window, 'fetch').and.resolveTo(
+        mockSseResponse(['event: done\ndata: {"type":"done","result":{"success":true,"content":"ok"}}']),
+      );
+
+      const { events } = await collect();
+
+      expect(events.map((e) => e.type)).toEqual(['done']);
+    });
+
+    it('surfaces pre-stream 4xx problem details (e.g. 409 CONTEXT_BUDGET_EXCEEDED) as an error with code', async () => {
+      spyOn(window, 'fetch').and.resolveTo({
+        ok: false,
+        status: 409,
+        statusText: 'Conflict',
+        body: null,
+        text: async () => JSON.stringify({ status: 409, code: 'CONTEXT_BUDGET_EXCEEDED', detail: 'too big' }),
+      } as unknown as Response);
+
+      const { events, error } = await collect();
+
+      expect(events).toEqual([]);
+      expect(error.status).toBe(409);
+      expect(error.error.code).toBe('CONTEXT_BUDGET_EXCEEDED');
+    });
+  });
 });

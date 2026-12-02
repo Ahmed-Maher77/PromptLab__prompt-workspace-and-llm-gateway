@@ -1,8 +1,9 @@
-import { Injectable } from '@angular/core';
+import { Injectable, inject } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { Observable } from 'rxjs';
 import { generateIdempotencyKey } from '../utils/uuid.util';
 import { retryTransientErrors } from '../utils/http-retry.util';
+import { AuthService } from './auth.service';
 
 export interface ConversationSummary {
   id: string;
@@ -162,11 +163,32 @@ export interface ResumeResult {
   message: string;
 }
 
+export type StreamMessageEvent =
+  | { type: 'meta'; traceId?: string; requestId: string; model: string; cacheHit: boolean }
+  | { type: 'delta'; content: string; ttftMs?: number }
+  | {
+      type: 'done';
+      result: {
+        success: boolean;
+        content?: string;
+        latencyMs?: number;
+        ttftMs?: number;
+        traceId?: string;
+        cacheHit?: boolean;
+        errorMessage?: string;
+      };
+    }
+  | { type: 'error'; error?: { code?: string; message?: string }; message?: string };
+
+/** Error code of the synthetic event emitted when a stream closes without `done` or `error`. */
+export const STREAM_INCOMPLETE_CODE = 'STREAM_INCOMPLETE';
+
 @Injectable({
   providedIn: 'root',
 })
 export class ConversationService {
   private readonly baseUrl = '/api/conversations';
+  private readonly authService = inject(AuthService, { optional: true });
 
   constructor(private readonly http: HttpClient) {}
 
@@ -210,6 +232,123 @@ export class ConversationService {
     return this.http
       .post<SendMessageResponse>(`${this.baseUrl}/${id}/messages`, { content }, { headers })
       .pipe(retryTransientErrors());
+  }
+
+  /**
+   * Streams an assistant reply over Server-Sent Events (`POST /api/conversations/:id/messages/stream`)
+   * using Fetch + ReadableStream and emits parsed meta/delta/done/error events.
+   */
+  sendMessageStream(
+    id: string,
+    content: string,
+    idempotencyKey?: string,
+    options?: { compressPrompt?: boolean; useSemanticCache?: boolean },
+  ): Observable<StreamMessageEvent> {
+    const key = idempotencyKey || generateIdempotencyKey();
+    const token = this.authService?.getToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      'Idempotency-Key': key,
+    };
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    return new Observable<StreamMessageEvent>((subscriber) => {
+      const abortController = new AbortController();
+
+      (async () => {
+        try {
+          const response = await fetch(`${this.baseUrl}/${id}/messages/stream`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              content,
+              ...(options?.compressPrompt !== undefined ? { compressPrompt: options.compressPrompt } : {}),
+              ...(options?.useSemanticCache !== undefined
+                ? { useSemanticCache: options.useSemanticCache }
+                : {}),
+            }),
+            signal: abortController.signal,
+          });
+
+          if (!response.ok || !response.body) {
+            // Pre-stream failures (404, 400, 409 CONTEXT_BUDGET_EXCEEDED, 429 ...) arrive as problem+json.
+            const text = await response.text().catch(() => response.statusText);
+            let body: unknown;
+            try {
+              body = JSON.parse(text);
+            } catch {
+              body = undefined;
+            }
+            subscriber.error({
+              status: response.status,
+              error: body && typeof body === 'object' ? body : { message: text || 'Stream failed' },
+            });
+            return;
+          }
+
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let sawTerminalEvent = false;
+
+          const handleLine = (rawLine: string): boolean => {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) return false;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === '[DONE]') return false;
+            try {
+              const parsed = JSON.parse(payload) as StreamMessageEvent;
+              subscriber.next(parsed);
+              if (parsed.type === 'done' || parsed.type === 'error') {
+                sawTerminalEvent = true;
+              }
+              // An error event ends the stream; the server follows it with `end` only.
+              return parsed.type === 'error';
+            } catch {
+              // ignore malformed SSE line
+              return false;
+            }
+          };
+
+          let stop = false;
+          while (!stop) {
+            const { done, value } = await reader.read();
+            buffer += done ? `${decoder.decode()}\n` : decoder.decode(value, { stream: true });
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+
+            for (const rawLine of lines) {
+              if (handleLine(rawLine)) {
+                stop = true;
+                break;
+              }
+            }
+            if (done) break;
+          }
+          if (stop) {
+            await reader.cancel().catch(() => undefined);
+          }
+
+          if (!sawTerminalEvent) {
+            // The connection closed without `done` or `error` (proxy cut, server crash, aborted upstream).
+            subscriber.next({
+              type: 'error',
+              error: { code: STREAM_INCOMPLETE_CODE, message: 'The stream ended before the reply completed.' },
+            });
+          }
+          subscriber.complete();
+        } catch (err) {
+          if (!abortController.signal.aborted) {
+            subscriber.error(err);
+          }
+        }
+      })();
+
+      return () => abortController.abort();
+    });
   }
 
   previewCompaction(id: string, compactThroughSequence?: number, idempotencyKey?: string): Observable<CompactionPreviewResult> {

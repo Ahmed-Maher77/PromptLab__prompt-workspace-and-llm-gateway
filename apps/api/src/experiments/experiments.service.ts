@@ -225,10 +225,12 @@ export class ExperimentsService {
       throw new BadRequestException('Both slotA and slotB configurations are required.');
     }
 
-    // 1. Prepare templates and resolve prompt text for Slot A and Slot B
+    // 1. Prepare templates and resolve prompt text for Slot A and Slot B concurrently
     // Validate both slots and scope prompt-version lookup to caller
-    const resolvedSlotA = await this.prepareSlot(dto.slotA, dto.commonInput, 'slotA', userId);
-    const resolvedSlotB = await this.prepareSlot(dto.slotB, dto.commonInput, 'slotB', userId);
+    const [resolvedSlotA, resolvedSlotB] = await Promise.all([
+      this.prepareSlot(dto.slotA, dto.commonInput, 'slotA', userId),
+      this.prepareSlot(dto.slotB, dto.commonInput, 'slotB', userId),
+    ]);
 
     // 2. Pre-compile evaluation criteria once for both slots
     const preparedCriteria = this.prepareCriteria(dto.evaluationCriteria || []);
@@ -448,9 +450,11 @@ export class ExperimentsService {
     userId: string,
     idempotencyKey?: string,
   ): Promise<SlotRunResult> {
+    let criteriaResults: CriterionResult[] = [];
     const execution = await this.llmExecutionService.execute({
       userId,
       operation: 'comparison.slot',
+      feature: 'model_comparison',
       model: config.model,
       provider: config.provider,
       name: `Comparison Slot ${slotLabel} (${config.model})`,
@@ -459,6 +463,18 @@ export class ExperimentsService {
       maxTokens: config.maxTokens,
       metadata: { slot: slotLabel, promptId: prepared.promptId },
       idempotencyKey,
+      onAfterCompletion: (result, trace) => {
+        const toolSpan = trace?.startToolCallSpan
+          ? trace.startToolCallSpan('criteria_evaluator', {
+              slot: slotLabel,
+              criteriaCount: criteria.length,
+            })
+          : undefined;
+        criteriaResults = this.evaluateCriteria(result.content || null, criteria);
+        toolSpan?.end('ok', {
+          passedCount: criteriaResults.filter((c) => c.passed).length,
+        });
+      },
     });
 
     const isSuccess = execution.success;
@@ -471,8 +487,10 @@ export class ExperimentsService {
     const estimatedCost = execution.cost;
     const errorCode = !isSuccess ? execution.errorType || 'PROVIDER_ERROR' : null;
 
-    // Evaluate criteria against output
-    const criteriaResults = this.evaluateCriteria(output, criteria);
+    // Fallback evaluation if trace hook wasn't triggered (e.g. replay)
+    if (criteriaResults.length === 0 && criteria.length > 0) {
+      criteriaResults = this.evaluateCriteria(output, criteria);
+    }
 
     return {
       slot: slotLabel,

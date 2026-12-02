@@ -1,5 +1,6 @@
 import {
   IsArray,
+  IsBoolean,
   IsInt,
   IsNotEmpty,
   IsNumber,
@@ -75,4 +76,17 @@ export class RunPlaygroundDto {
   @Min(1, { message: 'maxTokens must be between 1 and 32768' })
   @Max(32768, { message: 'maxTokens must be between 1 and 32768' })
   maxTokens?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(16384)
+  systemPrompt?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  autoRoute?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  useSemanticCache?: boolean;
 }

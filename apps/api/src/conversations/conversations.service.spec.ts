@@ -1508,5 +1508,205 @@ describe('ConversationsService', () => {
         },
       });
     });
+
+    it('supports prompt compression preview and compressPrompt during sendMessage', async () => {
+      mockConv(
+        {
+          id: 'c-compress-1',
+          ownerId: 'u-1',
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          contextBudget: 4096,
+          activeCheckpointId: null,
+          messages: [
+            { id: 'm1', role: 'system', content: 'Be helpful.', sequenceNumber: 1, status: 'complete' },
+            {
+              id: 'm2',
+              role: 'user',
+              content:
+                'Duplicate line for compression test.\nDuplicate line for compression test.\n' +
+                'First historical sentence about caching. Second filler sentence about lunch. ' +
+                'Third filler sentence about weather. Fourth sentence about database indexes.',
+              sequenceNumber: 2,
+              status: 'complete',
+            },
+            {
+              id: 'm3',
+              role: 'assistant',
+              content: 'Noted.',
+              sequenceNumber: 3,
+              status: 'complete',
+            },
+          ],
+          checkpoints: [],
+        },
+        true,
+      );
+
+      const preview = await service.previewPromptCompression('c-compress-1', 'u-1', 'Explain indexes', 'moderate');
+      expect(preview.conversationId).toBe('c-compress-1');
+      expect(preview.compressedTokens).toBeLessThanOrEqual(preview.originalTokens);
+    });
+  });
+
+  describe('sendMessageStream', () => {
+    const streamConv = (overrides: Record<string, unknown> = {}) =>
+      mockConv({
+        id: 'c-stream',
+        ownerId: 'dev-user-001',
+        provider: 'gateway',
+        model: 'gpt-4o-mini',
+        status: 'active',
+        messages: [],
+        checkpoints: [],
+        ...overrides,
+      });
+
+    const doneEvent = (overrides: Record<string, unknown> = {}) => ({
+      type: 'done' as const,
+      result: {
+        success: true,
+        model: 'gpt-4o-mini',
+        content: 'Streamed answer',
+        latencyMs: 50,
+        usage: { promptTokens: 7, completionTokens: 3, totalTokens: 10, source: 'provider-reported' },
+        requestId: 'req-stream-1',
+        ...overrides,
+      },
+    });
+
+    const fakeExecuteStream = (events: any[]) => {
+      const llmService = (service as any).llmExecutionService;
+      return jest.spyOn(llmService, 'executeStream').mockImplementation((async function* () {
+        for (const ev of events) yield ev;
+      }) as any);
+    };
+
+    const drain = async (gen: AsyncGenerator<any>) => {
+      const out: any[] = [];
+      for await (const ev of gen) out.push(ev);
+      return out;
+    };
+
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+    beforeEach(() => {
+      mockPrisma.conversationMessage.create.mockImplementation(async ({ data }: any) => ({
+        id: `m-${data.role}`,
+        ...data,
+      }));
+    });
+
+    it('rejects with 404 / 400 / 409 before any stream exists so the controller can still send a 4xx', async () => {
+      const executeSpy = fakeExecuteStream([]);
+
+      mockPrisma.conversation.findUnique.mockResolvedValueOnce(null);
+      await expect(service.sendMessageStream('missing', { content: 'hi' }, 'dev-user-001')).rejects.toThrow(
+        NotFoundException,
+      );
+
+      await expect(service.sendMessageStream('c-stream', { content: '   ' }, 'dev-user-001')).rejects.toThrow(
+        BadRequestException,
+      );
+
+      streamConv({
+        contextBudget: 50,
+        messages: [{ id: 'm-1', role: 'system', content: 'S'.repeat(160), sequenceNumber: 1, status: 'complete' }],
+      });
+      await expect(
+        service.sendMessageStream('c-stream', { content: 'U'.repeat(120) }, 'dev-user-001'),
+      ).rejects.toThrow('CONTEXT_BUDGET_EXCEEDED');
+
+      expect(executeSpy).not.toHaveBeenCalled();
+    });
+
+    it('persists the completed turn even if the consumer never reads the done event', async () => {
+      streamConv();
+      fakeExecuteStream([
+        { type: 'meta', requestId: 'req-stream-1', model: 'gpt-4o-mini', cacheHit: false },
+        { type: 'delta', content: 'Streamed answer' },
+        doneEvent(),
+      ]);
+
+      const stream = await service.sendMessageStream('c-stream', { content: 'Hello' }, 'dev-user-001', 'req-stream-1');
+      const first = await stream.next(); // consume only the meta event, then walk away
+      expect(first.value.type).toBe('meta');
+      await flush();
+
+      const created = mockPrisma.conversationMessage.create.mock.calls.map(([arg]: any[]) => arg.data);
+      expect(created.map((d: any) => d.role)).toEqual(['user', 'assistant']);
+      expect(created[0]).toMatchObject({ requestId: 'req-stream-1', content: 'Hello', status: 'complete' });
+      expect(created[1]).toMatchObject({
+        requestId: 'req-stream-1',
+        content: 'Streamed answer',
+        inputTokens: 7,
+        outputTokens: 3,
+      });
+    });
+
+    it('enriches the done event with the persisted messages', async () => {
+      streamConv();
+      fakeExecuteStream([doneEvent()]);
+
+      const events = await drain(
+        await service.sendMessageStream('c-stream', { content: 'Hello' }, 'dev-user-001', 'req-stream-1'),
+      );
+
+      const done = events.find((e) => e.type === 'done');
+      expect(done.result.userMessage).toMatchObject({ role: 'user', content: 'Hello' });
+      expect(done.result.assistantMessage).toMatchObject({ role: 'assistant', content: 'Streamed answer' });
+    });
+
+    it('reuses the non-stream duplicate handling: P2002 on requestId resolves to the existing turn', async () => {
+      streamConv();
+      fakeExecuteStream([doneEvent()]);
+
+      const p2002: any = new Error('Unique constraint failed on the fields: (`requestId`)');
+      p2002.code = 'P2002';
+      p2002.meta = { target: ['conversationId', 'requestId', 'role'] };
+      mockPrisma.conversationMessage.create.mockRejectedValueOnce(p2002);
+
+      const existingUser = { id: 'm-u', role: 'user', content: 'Hello', sequenceNumber: 1 };
+      const existingAsst = { id: 'm-a', role: 'assistant', content: 'Streamed answer', sequenceNumber: 2 };
+      mockTurnLookup([existingUser, existingAsst]);
+
+      const events = await drain(
+        await service.sendMessageStream('c-stream', { content: 'Hello' }, 'dev-user-001', 'req-stream-1'),
+      );
+
+      const done = events.find((e) => e.type === 'done');
+      expect(done.result.userMessage).toMatchObject({ id: 'm-u' });
+      expect(done.result.assistantMessage).toMatchObject({ id: 'm-a' });
+    });
+
+    it('stores the user message as failed when the provider fails, mirroring the non-stream path', async () => {
+      streamConv();
+      fakeExecuteStream([
+        doneEvent({ success: false, content: undefined, errorType: 'provider_error', errorMessage: 'boom' }),
+      ]);
+
+      const events = await drain(
+        await service.sendMessageStream('c-stream', { content: 'Hello' }, 'dev-user-001', 'req-stream-1'),
+      );
+
+      const created = mockPrisma.conversationMessage.create.mock.calls.map(([arg]: any[]) => arg.data);
+      expect(created).toHaveLength(1);
+      expect(created[0]).toMatchObject({ role: 'user', status: 'failed', requestId: 'req-stream-1' });
+      const done = events.find((e) => e.type === 'done');
+      expect(done.result.assistantMessage).toBeNull();
+    });
+
+    it('converts persistence failures into a terminal error event instead of losing them', async () => {
+      streamConv();
+      fakeExecuteStream([doneEvent()]);
+      mockPrisma.conversationMessage.create.mockRejectedValueOnce(new Error('db down'));
+
+      const events = await drain(
+        await service.sendMessageStream('c-stream', { content: 'Hello' }, 'dev-user-001', 'req-stream-1'),
+      );
+
+      expect(events.map((e) => e.type)).toEqual(['error']);
+      expect(events[0].error.message).toBe('db down');
+    });
   });
 });

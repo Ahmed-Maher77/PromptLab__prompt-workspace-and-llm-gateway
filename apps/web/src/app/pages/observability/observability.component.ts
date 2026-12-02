@@ -19,6 +19,8 @@ import { toApiErrorMessage } from '../../utils/api-error.util';
 import {
   ObservabilityService,
   ObservabilityStatus,
+  ObservabilityMetricsResponse,
+  ObservabilityAlertsResponse,
   TraceRecord,
   TraceSpan,
 } from '../../services/observability.service';
@@ -45,6 +47,8 @@ import {
 })
 export class ObservabilityComponent implements OnInit {
   status: ObservabilityStatus | null = null;
+  metrics: ObservabilityMetricsResponse | null = null;
+  alerts: ObservabilityAlertsResponse | null = null;
   traces: TraceRecord[] = [];
   selectedTrace: TraceRecord | null = null;
 
@@ -99,6 +103,28 @@ export class ObservabilityComponent implements OnInit {
         this.errorMessage = `Failed to load observability status: ${toApiErrorMessage(err, 'Server error')}`;
       },
     });
+
+    if (typeof this.observabilityService.getMetrics === 'function') {
+      this.observabilityService.getMetrics().subscribe({
+        next: (metrics) => {
+          this.metrics = metrics;
+        },
+        error: () => {
+          // Optional for non-admin callers
+        },
+      });
+    }
+
+    if (typeof this.observabilityService.getAlerts === 'function') {
+      this.observabilityService.getAlerts().subscribe({
+        next: (alerts) => {
+          this.alerts = alerts;
+        },
+        error: () => {
+          // Optional for non-admin callers
+        },
+      });
+    }
 
     this.tracesRequest?.unsubscribe();
     this.tracesRequest = this.observabilityService

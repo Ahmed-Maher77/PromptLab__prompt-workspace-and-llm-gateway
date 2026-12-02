@@ -267,13 +267,16 @@ describe('AllExceptionsFilter', () => {
   describe('Request ID handling', () => {
     it('reuses req.id set by RequestIdMiddleware', () => {
       (mockRequest as any).id = 'req-from-middleware-123';
+      (mockRequest as any).traceId = '4bf92f3577b34da6a3ce929d0e0e4736';
 
       const exception = new HttpException('Bad Request', HttpStatus.BAD_REQUEST);
       filter.catch(exception, mockHost);
 
       expect(mockResponse.setHeader).toHaveBeenCalledWith('x-request-id', 'req-from-middleware-123');
+      expect(mockResponse.setHeader).toHaveBeenCalledWith('x-trace-id', '4bf92f3577b34da6a3ce929d0e0e4736');
       const body = mockResponse.json.mock.calls[0][0];
       expect(body.requestId).toBe('req-from-middleware-123');
+      expect(body.traceId).toBe('4bf92f3577b34da6a3ce929d0e0e4736');
     });
 
     it('propagates incoming x-request-id header when provided', () => {

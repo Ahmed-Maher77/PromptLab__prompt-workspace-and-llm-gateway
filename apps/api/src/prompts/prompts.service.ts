@@ -1,7 +1,8 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProvidersService, CompletionResult } from '../providers/providers.service';
-import { LlmExecutionService } from '../llm/llm-execution.service';
+import { LlmExecutionService, LlmStreamEvent } from '../llm/llm-execution.service';
+import { assemblePrefixStableMessages } from '../llm/prefix-cache';
 import { CreatePromptDto, PromptVariableDto, FewShotExampleDto } from './dto/create-prompt.dto';
 import { CreateVersionDto } from './dto/create-version.dto';
 import { PreviewPromptDto, RunPlaygroundDto } from './dto/run-prompt.dto';
@@ -394,20 +395,34 @@ export class PromptsService {
       );
     }
 
+    // Assemble stable prefix context (system prompt + few-shot examples) before dynamic prompt when present
+    let messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+    if (dto.systemPrompt?.trim() || (dto.examples && dto.examples.length > 0)) {
+      const basePreview = this.resolveTemplate({
+        templateBody: dto.templateBody,
+        variables: dto.variables,
+      });
+      messages = assemblePrefixStableMessages({
+        systemPrompt: dto.systemPrompt,
+        fewShotExamples: dto.examples,
+        userInput: basePreview.resolvedPrompt,
+      });
+    } else {
+      messages = [{ role: 'user', content: preview.resolvedPrompt }];
+    }
+
     const execution = await this.llmExecutionService.execute({
       userId,
       operation: 'playground.execute',
+      feature: 'prompt_studio',
       model: dto.model,
       provider: 'gateway',
       name: `Playground (${dto.model})`,
-      messages: [
-        {
-          role: 'user',
-          content: preview.resolvedPrompt,
-        },
-      ],
+      messages,
       temperature: dto.temperature,
       maxTokens: dto.maxTokens,
+      autoRoute: dto.autoRoute,
+      useSemanticCache: dto.useSemanticCache,
       idempotencyKey,
     });
 
@@ -415,5 +430,59 @@ export class PromptsService {
       ...execution,
       resolvedPrompt: preview.resolvedPrompt,
     };
+  }
+
+  /**
+   * Streams a playground prompt execution over SSE while honoring prefix-stable assembly,
+   * optional semantic caching, and complexity routing.
+   */
+  async runPlaygroundStream(
+    dto: RunPlaygroundDto,
+    userId: string,
+    idempotencyKey?: string,
+    signal?: AbortSignal,
+  ): Promise<AsyncGenerator<LlmStreamEvent>> {
+    const preview = this.resolveTemplate({
+      templateBody: dto.templateBody,
+      variables: dto.variables,
+      examples: dto.examples,
+    });
+
+    if (preview.missingVariables.length > 0) {
+      throw new BadRequestException(
+        `Cannot run prompt: missing required variable(s): ${preview.missingVariables.join(', ')}`,
+      );
+    }
+
+    let messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+    if (dto.systemPrompt?.trim() || (dto.examples && dto.examples.length > 0)) {
+      const basePreview = this.resolveTemplate({
+        templateBody: dto.templateBody,
+        variables: dto.variables,
+      });
+      messages = assemblePrefixStableMessages({
+        systemPrompt: dto.systemPrompt,
+        fewShotExamples: dto.examples,
+        userInput: basePreview.resolvedPrompt,
+      });
+    } else {
+      messages = [{ role: 'user', content: preview.resolvedPrompt }];
+    }
+
+    return this.llmExecutionService.executeStream({
+      userId,
+      operation: 'playground.execute',
+      feature: 'prompt_studio',
+      model: dto.model,
+      provider: 'gateway',
+      name: `Playground Stream (${dto.model})`,
+      messages,
+      temperature: dto.temperature,
+      maxTokens: dto.maxTokens,
+      autoRoute: dto.autoRoute,
+      useSemanticCache: dto.useSemanticCache,
+      idempotencyKey,
+      signal,
+    });
   }
 }

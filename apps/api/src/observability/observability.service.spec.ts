@@ -1,3 +1,9 @@
+import {
+  BadGatewayException,
+  BadRequestException,
+  ServiceUnavailableException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { ObservabilityService } from './observability.service';
@@ -80,7 +86,9 @@ describe('ObservabilityService', () => {
         cost: 0.00025,
       });
 
-      expect(record.id).toBe(trace.traceId);
+      expect(record.traceId).toBe(trace.traceId);
+      expect(record.id).toBe(trace.recordId);
+      expect(record.id).not.toBe(trace.traceId);
       expect(record.model).toBe('gpt-4o');
       expect(record.totalTokens).toBe(30);
       expect(record.status).toBe('success');
@@ -90,9 +98,10 @@ describe('ObservabilityService', () => {
       expect(record.spans[1].parentSpanId).toBe(trace.rootSpanId);
 
       // Verify trace is retrieved from buffer
-      const stored = service.getTrace(trace.traceId);
+      const stored = service.getTrace(record.id);
       expect(stored).toBeDefined();
-      expect(stored?.id).toBe(trace.traceId);
+      expect(stored?.id).toBe(record.id);
+      expect(service.getTrace(trace.traceId)).toBeNull();
     });
 
     it('filters traces by status and operation', () => {
@@ -371,7 +380,7 @@ describe('ObservabilityService', () => {
       const trace = otelService.startTrace({ name: 'resilience', operation: 'playground.execute', model: 'm', provider: 'p' });
       expect(() => trace.complete({ status: 'success' })).not.toThrow();
       await expect(otelService.flush()).resolves.toBeUndefined();
-      expect(otelService.getTrace(trace.traceId)).toBeDefined();
+      expect(otelService.getTrace(trace.recordId)).toBeDefined();
     });
 
     it('flushes queued spans on application shutdown', async () => {
@@ -414,6 +423,251 @@ describe('ObservabilityService', () => {
         expect(id).not.toBe('0'.repeat(32));
       }
       expect(ids.generateSpanId()).toMatch(/^[0-9a-f]{16}$/);
+    });
+  });
+
+  describe('pipeline stage spans, per-feature token usage, trace correlation & LLM-as-judge', () => {
+    it('records retrieval, tool_call, compaction, quota and gateway spans and computes p50/p95 stage latencies and per-feature usage', () => {
+      const trace = service.startTrace({
+        name: 'conv-turn',
+        operation: 'conversation.turn',
+        feature: 'conversations',
+        model: 'gpt-4o-mini',
+        provider: 'openai',
+        userId: 'user-1',
+      });
+
+      const retrievalSpan = trace.startRetrievalSpan('postgres_context', { messageCount: 5 });
+      retrievalSpan.end('ok');
+
+      const compactionSpan = trace.startCompactionSpan('compress', { tokensSaved: 120 });
+      compactionSpan.end('ok');
+
+      const toolSpan = trace.startToolCallSpan('criteria_evaluator', { passed: true });
+      toolSpan.end('ok');
+
+      const reserveSpan = trace.startSpan('quota.reserve');
+      reserveSpan.end('ok');
+
+      const gwSpan = trace.startSpan('litellm.chat_completion');
+      gwSpan.end('ok');
+
+      trace.recordPreSpan({
+        name: 'compaction.summarize',
+        stage: 'compaction',
+        startTime: new Date(Date.now() - 25),
+        endTime: new Date(),
+        status: 'ok',
+      });
+
+      const record = trace.complete({
+        status: 'success',
+        usage: { promptTokens: 200, completionTokens: 80, totalTokens: 280, source: 'provider-reported' },
+        cost: 0.0002,
+      });
+
+      expect(record.feature).toBe('conversations');
+      expect(record.spans.some((s) => s.stage === 'retrieval')).toBe(true);
+      expect(record.spans.some((s) => s.stage === 'tool_call')).toBe(true);
+      expect(record.spans.some((s) => s.stage === 'compaction')).toBe(true);
+      expect(record.spans.some((s) => s.stage === 'quota_reserve')).toBe(true);
+      expect(record.spans.some((s) => s.stage === 'gateway_call')).toBe(true);
+
+      const metrics = service.getMetrics();
+      expect(metrics.totalTraces).toBe(1);
+      expect(metrics.stageLatencies.find((s) => s.stage === 'retrieval')?.count).toBe(1);
+      expect(metrics.stageLatencies.find((s) => s.stage === 'compaction')?.count).toBe(2);
+      expect(metrics.featureUsage).toEqual([
+        {
+          feature: 'conversations',
+          traceCount: 1,
+          inputTokens: 200,
+          outputTokens: 80,
+          totalTokens: 280,
+          estimatedCostUsd: 0.0002,
+        },
+      ]);
+    });
+
+    it('preserves ambient AsyncLocalStorage traceId across request -> trace -> OTel span', async () => {
+      const { runWithTraceContext } = require('./trace-context');
+      const expectedTraceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+
+      const record = await runWithTraceContext(
+        {
+          traceId: expectedTraceId,
+          requestId: 'req-corr-1',
+          userAction: 'playground.submit',
+        },
+        async () => {
+          const trace = service.startTrace({
+            name: 'correlated-run',
+            operation: 'playground.execute',
+            model: 'gpt-4o-mini',
+            provider: 'openai',
+          });
+          return trace.complete({ status: 'success' });
+        },
+      );
+
+      expect(record.traceId).toBe(expectedTraceId);
+      expect(record.userAction).toBe('playground.submit');
+      expect(record.metadata.traceparent).toMatch(new RegExp(`^00-${expectedTraceId}-[0-9a-f]{16}-01$`));
+    });
+
+    it('runs LLM-as-judge evaluation, stores in Prisma when available, and attaches to trace', async () => {
+      const prismaMock = {
+        traceEvaluation: {
+          create: jest.fn().mockImplementation(async ({ data }: any) => ({
+            id: 'eval-db-1',
+            ...data,
+            createdAt: new Date('2026-12-02T12:00:00Z'),
+          })),
+          findMany: jest.fn().mockResolvedValue([]),
+        },
+      };
+      const providersMock = {
+        executeChatCompletion: jest.fn().mockResolvedValue({
+          success: true,
+          model: 'gpt-4o-mini',
+          content: JSON.stringify({
+            score: 4.5,
+            reasoning: 'Accurate and concise.',
+            dimensions: { relevance: 5, accuracy: 4, clarity: 4.5 },
+          }),
+          latencyMs: 110,
+        }),
+      };
+
+      const judgeObs = new ObservabilityService(
+        { ENABLE_TELEMETRY: true } as any,
+        configServiceMock as any,
+        [],
+        prismaMock as any,
+        providersMock as any,
+      );
+
+      const trace = judgeObs.startTrace({
+        name: 'judged-run',
+        operation: 'playground.execute',
+        model: 'gpt-4o-mini',
+        provider: 'openai',
+      });
+      const rec = trace.complete({ status: 'success' });
+
+      const evalRecord = await judgeObs.evaluateTrace(
+        rec.id,
+        { prompt: 'Explain CAP theorem', output: 'Consistency, Availability, Partition Tolerance.' },
+        'admin-1',
+      );
+
+      expect(providersMock.executeChatCompletion).toHaveBeenCalled();
+      expect(prismaMock.traceEvaluation.create).toHaveBeenCalled();
+      expect(evalRecord.evaluator).toBe('llm-judge');
+      expect(evalRecord.score).toBe(4.5);
+      expect(judgeObs.getTrace(rec.id)?.evaluations).toHaveLength(1);
+    });
+    describe('trace record ids and evaluation integrity', () => {
+      const { runWithTraceContext } = require('./trace-context');
+      const sharedTraceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+
+      const makeJudgeObs = (providers: any, prisma?: any) =>
+        new ObservabilityService(
+          { ENABLE_TELEMETRY: true } as any,
+          configServiceMock as any,
+          [],
+          prisma,
+          providers,
+        );
+      const completeOne = (obs: ObservabilityService, name: string) =>
+        obs
+          .startTrace({ name, operation: 'comparison.slot', model: 'gpt-4o-mini', provider: 'openai' })
+          .complete({ status: 'success' });
+
+      it('gives every record a unique id while records of one request share the correlation traceId', async () => {
+        const [a, b] = await runWithTraceContext({ traceId: sharedTraceId, requestId: 'req-1' }, async () => [
+          completeOne(service, 'slot-a'),
+          completeOne(service, 'slot-b'),
+        ]);
+
+        expect(a.traceId).toBe(sharedTraceId);
+        expect(b.traceId).toBe(sharedTraceId);
+        expect(a.id).not.toBe(b.id);
+        expect(service.getTrace(a.id)?.name).toBe('slot-a');
+        expect(service.getTrace(b.id)?.name).toBe('slot-b');
+        expect(service.getTraces({ traceId: sharedTraceId }).map((t) => t.id).sort()).toEqual(
+          [a.id, b.id].sort(),
+        );
+      });
+
+      it('attaches evaluations to exactly one record even when records share a traceId', async () => {
+        const providers = { executeChatCompletion: jest.fn() };
+        const obs = makeJudgeObs(providers);
+        const [a, b] = await runWithTraceContext({ traceId: sharedTraceId }, async () => [
+          completeOne(obs, 'slot-a'),
+          completeOne(obs, 'slot-b'),
+        ]);
+
+        await obs.evaluateTrace(a.id, { score: 4 }, 'admin-1');
+
+        expect(obs.getTrace(a.id)?.evaluations).toHaveLength(1);
+        expect(obs.getTrace(b.id)?.evaluations ?? []).toHaveLength(0);
+        expect(await obs.getTraceEvaluations(a.id)).toHaveLength(1);
+        expect(await obs.getTraceEvaluations(b.id)).toHaveLength(0);
+      });
+
+      it('returns a 502 with the judge error and stores nothing when the judge fails', async () => {
+        const providers = {
+          executeChatCompletion: jest
+            .fn()
+            .mockResolvedValue({ success: false, errorType: 'timeout', errorMessage: 'judge timed out' }),
+        };
+        const prisma = { traceEvaluation: { create: jest.fn(), findMany: jest.fn() } };
+        const obs = makeJudgeObs(providers, prisma);
+        const rec = completeOne(obs, 'judged');
+
+        const attempt = obs.evaluateTrace(rec.id, { prompt: 'p', output: 'o' }, 'admin-1');
+        await expect(attempt).rejects.toBeInstanceOf(BadGatewayException);
+        await expect(attempt).rejects.toThrow('judge timed out');
+        expect(prisma.traceEvaluation.create).not.toHaveBeenCalled();
+        expect(obs.getTrace(rec.id)?.evaluations ?? []).toHaveLength(0);
+      });
+
+      it('returns a 422 and stores nothing when the judge answer is not valid score JSON', async () => {
+        const providers = {
+          executeChatCompletion: jest.fn().mockResolvedValue({ success: true, content: 'looks good to me' }),
+        };
+        const obs = makeJudgeObs(providers);
+        const rec = completeOne(obs, 'judged');
+
+        await expect(obs.evaluateTrace(rec.id, { prompt: 'p', output: 'o' }, 'admin-1')).rejects.toBeInstanceOf(
+          UnprocessableEntityException,
+        );
+        expect(obs.getTrace(rec.id)?.evaluations ?? []).toHaveLength(0);
+      });
+
+      it('rejects instead of inventing a heuristic score when no score and no judge input is given', async () => {
+        const obs = makeJudgeObs({ executeChatCompletion: jest.fn() });
+        const rec = completeOne(obs, 'no-input');
+
+        await expect(obs.evaluateTrace(rec.id, {}, 'admin-1')).rejects.toBeInstanceOf(BadRequestException);
+        await expect(
+          obs.evaluateTrace(rec.id, { prompt: 'p', output: 'o', runJudge: false }, 'admin-1'),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      });
+
+      it('does not return a fake persisted evaluation when the database write fails', async () => {
+        const prisma = {
+          traceEvaluation: { create: jest.fn().mockRejectedValue(new Error('db down')), findMany: jest.fn() },
+        };
+        const obs = makeJudgeObs({ executeChatCompletion: jest.fn() }, prisma);
+        const rec = completeOne(obs, 'db-fail');
+
+        await expect(obs.evaluateTrace(rec.id, { score: 3 }, 'admin-1')).rejects.toBeInstanceOf(
+          ServiceUnavailableException,
+        );
+        expect(obs.getTrace(rec.id)?.evaluations ?? []).toHaveLength(0);
+      });
     });
   });
 });

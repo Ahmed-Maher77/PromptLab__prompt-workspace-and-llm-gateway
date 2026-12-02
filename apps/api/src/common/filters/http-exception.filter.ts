@@ -10,6 +10,7 @@ import { Request, Response } from 'express';
 import { Prisma } from '@prisma/client';
 import * as crypto from 'crypto';
 import { STATUS_CODES } from 'http';
+import { getTraceContext } from '../../observability/trace-context';
 
 /** RFC 9457 `title`: the standard HTTP reason phrase for the status (Node's own table). */
 function getStatusTitle(status: number): string {
@@ -44,8 +45,18 @@ export class AllExceptionsFilter implements ExceptionFilter {
         ? incomingRequestId.trim()
         : crypto.randomUUID();
 
+    const traceId =
+      (request as any)?.traceId ||
+      getTraceContext()?.traceId ||
+      (typeof request?.headers?.['x-trace-id'] === 'string'
+        ? request.headers['x-trace-id'].trim()
+        : undefined);
+
     if (typeof response?.setHeader === 'function') {
       response.setHeader('x-request-id', requestId);
+      if (traceId) {
+        response.setHeader('x-trace-id', traceId);
+      }
       response.setHeader('Content-Type', 'application/problem+json');
     }
 
@@ -218,6 +229,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       timestamp: new Date().toISOString(),
       path: reqUrl,
       requestId,
+      ...(traceId ? { traceId } : {}),
     });
   }
 }

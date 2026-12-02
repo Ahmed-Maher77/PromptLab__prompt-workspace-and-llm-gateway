@@ -1,0 +1,50 @@
+{
+  "meta": {
+    "simulated": true,
+    "stubModelBanner": "Generated with a deterministic stub model — not real model quality",
+    "generatedAt": "2026-12-02T19:18:58.591Z",
+    "sourceBenchmark": "docs/benchmark/results/SAMPLE-simulated.json",
+    "bakedInAssumptions": [
+      "All prices, latencies and accuracies come from invented profiles in scripts/benchmark/simulate.mjs; nothing was measured on a real provider.",
+      "The cache workload is built with repeats: each base query is followed by two near-duplicates, so at most 66.67% of queries can hit. The measured hit rate reflects that construction and the local hashing embedder, not production traffic.",
+      "The post-cache monthly cost multiplies the routed cost by (1 - hit rate), i.e. it assumes production traffic repeats as often as this workload.",
+      "The embedder is the local deterministic feature-hashing embedder, not a semantic model: similarity here is mostly lexical overlap.",
+      "Prompt compression is measured on a synthetic transcript that deliberately contains duplicated lines, so the reduction is an upper-bound illustration."
+    ]
+  },
+  "baselineStrategies": {
+    "allOnSimLargeUsd": 851.18,
+    "allOnSimLargePassRate": 1,
+    "allOnSimMediumUsd": 35.66,
+    "allOnSimMediumPassRate": 0.9,
+    "routedMatrixUsd": 50.78,
+    "routedMatrixPassRate": 1
+  },
+  "routingSavings": {
+    "savingsVsAllLargeUsd": 800.4,
+    "savingsVsAllLargePct": 94.03
+  },
+  "semanticCache": {
+    "implementation": "apps/api SemanticCacheService (compiled), shipped default threshold",
+    "embedder": "local-deterministic-hash-v1",
+    "threshold": 0.92,
+    "maxPossibleHitRate": 0.6667,
+    "workloadQueries": 30,
+    "cacheHits": 18,
+    "cacheHitRate": 0.6,
+    "postCacheMonthlyUsd": 20.31,
+    "additionalSavingsUsd": 30.47
+  },
+  "promptCompression": {
+    "rawTokens": 1458,
+    "compressedTokens": 828,
+    "tokensSaved": 630,
+    "reductionPct": 43.21
+  },
+  "combinedMonthlySummary": {
+    "baselineAllLargeUsd": 851.18,
+    "routedPlusCacheUsd": 20.31,
+    "totalSavingsUsd": 830.87,
+    "totalSavingsPct": 97.61
+  }
+}

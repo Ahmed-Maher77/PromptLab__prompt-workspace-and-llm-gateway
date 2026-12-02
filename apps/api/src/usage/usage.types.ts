@@ -28,6 +28,10 @@ export interface UsageRecordItem {
   requestId: string;
   userId: string;
   conversationId: string | null;
+  tenantId?: string | null;
+  feature?: string | null;
+  serviceName?: string | null;
+  serviceKeyId?: string | null;
   provider: string;
   model: string;
   inputTokens: number;
@@ -36,8 +40,72 @@ export interface UsageRecordItem {
   tokenUsageSource: ApiTokenUsageSource;
   reservedTokens: number;
   estimatedCost: number | null;
+  latencyMs?: number | null;
+  traceId?: string | null;
+  fallbackUsed?: boolean;
+  deploymentId?: string | null;
   status: ApiUsageStatus;
   operation: ApiUsageOperation | null;
+  createdAt: Date;
+  reconciledAt: Date | null;
+}
+
+export interface CostAttributionBreakdown {
+  scope: {
+    tenantId?: string;
+    feature?: string;
+    from?: string;
+    to?: string;
+  };
+  totals: {
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+  };
+  /** True when more than `recordLimit` records matched, so totals cover only the most recent ones. */
+  truncated: boolean;
+  recordLimit: number;
+  byTenant: Array<{
+    tenantId: string;
+    requests: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+  }>;
+  byFeature: Array<{
+    feature: string;
+    requests: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+  }>;
+  byModel: Array<{
+    model: string;
+    requests: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+  }>;
+}
+
+export interface EgressAuditItem {
+  id: string;
+  requestId: string;
+  traceId: string | null;
+  userId: string;
+  tenantId: string | null;
+  serviceName: string | null;
+  serviceKeyId: string | null;
+  feature: string | null;
+  provider: string;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCost: number | null;
+  latencyMs: number | null;
+  status: ApiUsageStatus;
+  fallbackUsed: boolean;
+  deploymentId: string | null;
   createdAt: Date;
   reconciledAt: Date | null;
 }

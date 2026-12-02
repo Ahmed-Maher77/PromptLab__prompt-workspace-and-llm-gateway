@@ -51,4 +51,9 @@ describe('LiteLLM gateway config (infra/litellm/config.yaml)', () => {
       expect(line).toMatch(/os\.environ\//);
     }
   });
+
+  it('never configures cross-model fallbacks (ADR-015 / ADR-020)', () => {
+    expect(config).not.toMatch(/^\s*fallbacks\s*:/m);
+    expect(config).not.toMatch(/^\s*context_window_fallbacks\s*:/m);
+  });
 });

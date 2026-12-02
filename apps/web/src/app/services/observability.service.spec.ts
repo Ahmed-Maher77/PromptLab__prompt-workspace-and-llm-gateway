@@ -55,6 +55,7 @@ describe('ObservabilityService', () => {
     const mockTraces: TraceRecord[] = [
       {
         id: 'trace-1',
+        traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
         name: 'playground.execute',
         operation: 'playground.execute',
         status: 'success',
@@ -96,6 +97,7 @@ describe('ObservabilityService', () => {
   it('fetches single trace by ID', (done) => {
     const mockTrace: TraceRecord = {
       id: 'trace-1',
+      traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
       name: 'playground.execute',
       operation: 'playground.execute',
       status: 'success',
@@ -135,5 +137,52 @@ describe('ObservabilityService', () => {
     const req = httpTesting.expectOne('/api/observability/clear');
     expect(req.request.method).toBe('POST');
     req.flush({ success: true, message: 'In-memory trace buffer cleared.' });
+  });
+
+  it('fetches stage latency metrics, feature usage, SLOs, and alerts', (done) => {
+    service.getMetrics().subscribe((m) => {
+      expect(m.stageLatencies.length).toBe(1);
+      expect(m.stageLatencies[0].p95Ms).toBe(180);
+      expect(m.featureUsage[0].feature).toBe('conversations');
+    });
+
+    const metricsReq = httpTesting.expectOne('/api/observability/metrics');
+    expect(metricsReq.request.method).toBe('GET');
+    metricsReq.flush({
+      totalTraces: 5,
+      stageLatencies: [
+        { stage: 'gateway_call', count: 5, errorCount: 0, p50Ms: 90, p95Ms: 180, avgMs: 100, maxMs: 200 },
+      ],
+      featureUsage: [
+        { feature: 'conversations', traceCount: 5, inputTokens: 200, outputTokens: 100, totalTokens: 300, estimatedCostUsd: 0.001 },
+      ],
+      sloStatus: {
+        targets: { p50LatencyMs: 1500, p95LatencyMs: 4000, availability: 0.995 },
+        observed: {
+          totalRequests: 5,
+          availabilityDenominator: 5,
+          successCount: 5,
+          errorCount: 0,
+          rateLimitedCount: 0,
+          availability: 1,
+          p50LatencyMs: 100,
+          p95LatencyMs: 190,
+          errorBudgetRemainingPct: 100,
+        },
+        compliance: { p50Met: true, p95Met: true, availabilityMet: true, allMet: true },
+      },
+      costAnomalyAlertCount: 0,
+      sloAlertCount: 0,
+    });
+
+    service.getAlerts().subscribe((a) => {
+      expect(a.costAnomalies).toEqual([]);
+      expect(a.sloAlerts).toEqual([]);
+      done();
+    });
+
+    const alertsReq = httpTesting.expectOne('/api/observability/alerts');
+    expect(alertsReq.request.method).toBe('GET');
+    alertsReq.flush({ costAnomalies: [], sloAlerts: [] });
   });
 });

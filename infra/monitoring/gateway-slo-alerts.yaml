@@ -1,0 +1,64 @@
+# PromptLab Gateway & Tracing SLO Alert Rules (PrometheusRule / Alertmanager compatible)
+groups:
+  - name: promptlab.gateway.slo
+    interval: 30s
+    rules:
+      - alert: PromptLabGatewayAvailabilitySloBreach
+        expr: |
+          (
+            sum(rate(promptlab_llm_requests_total{status="success"}[5m]))
+            /
+            clamp_min(sum(rate(promptlab_llm_requests_total{status!="rate_limited"}[5m])), 1)
+          ) < 0.995
+        for: 5m
+        labels:
+          severity: critical
+          service: promptlab-gateway
+        annotations:
+          summary: "PromptLab LLM availability fell below 99.5% SLO"
+          description: "Non-rate-limited success rate is below 99.5% over the last 5 minutes. Check /api/observability/slos and upstream LiteLLM deployments."
+          runbook: "docs/knowledge/operations/gateway-runbook.md"
+
+      - alert: PromptLabGatewayP95LatencySloBreach
+        expr: histogram_quantile(0.95, sum(rate(promptlab_llm_request_duration_ms_bucket[5m])) by (le)) > 4000
+        for: 5m
+        labels:
+          severity: warning
+          service: promptlab-gateway
+        annotations:
+          summary: "PromptLab p95 latency exceeded 4000ms SLO"
+          description: "End-to-end p95 latency exceeded 4000ms. Inspect /api/observability/metrics stage breakdown."
+          runbook: "docs/knowledge/operations/gateway-runbook.md"
+
+      - alert: PromptLabGatewayP50LatencySloBreach
+        expr: histogram_quantile(0.50, sum(rate(promptlab_llm_request_duration_ms_bucket[5m])) by (le)) > 1500
+        for: 5m
+        labels:
+          severity: warning
+          service: promptlab-gateway
+        annotations:
+          summary: "PromptLab p50 latency exceeded 1500ms SLO"
+          description: "Median request latency exceeded 1500ms."
+          runbook: "docs/knowledge/operations/gateway-runbook.md"
+
+      - alert: PromptLabSameModelFallbackSpike
+        expr: sum(rate(promptlab_gateway_fallback_total[5m])) > 0.1
+        for: 3m
+        labels:
+          severity: warning
+          service: promptlab-gateway
+        annotations:
+          summary: "Frequent primary-to-fallback deployment failovers detected"
+          description: "Primary LiteLLM gateway deployment is failing over to secondary same-model deployment."
+          runbook: "docs/knowledge/operations/gateway-runbook.md"
+
+      - alert: PromptLabTokenSpendAnomaly
+        expr: promptlab_cost_anomaly_alerts_total > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: promptlab-observability
+        annotations:
+          summary: "Anomalous token or USD cost spike detected"
+          description: "A trace exceeded the rolling baseline threshold. Inspect /api/observability/alerts and /api/usage/attribution."
+          runbook: "docs/knowledge/operations/tracing-runbook.md"

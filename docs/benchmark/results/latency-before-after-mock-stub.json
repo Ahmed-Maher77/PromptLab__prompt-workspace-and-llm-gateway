@@ -1,0 +1,86 @@
+{
+  "meta": {
+    "measuredAgainst": "local mock gateway (scripts/benchmark/simulate.mjs)",
+    "simulated": true,
+    "stubModelBanner": "Generated with a deterministic stub model — not real model quality",
+    "latencyScale": 0.25,
+    "generatedAt": "2026-12-02T19:19:27.248Z",
+    "bakedInEffects": [
+      "Prefix caching: the mock gateway multiplies a request's delay by 0.72 whenever it has already seen the same system prompt (>= 120 chars) for that model (simulate.mjs). The \"Stable-prefix\" improvement is that coded 28% discount, not a measured provider effect.",
+      "Streaming: the mock emits the first SSE token after 15% of the call's delay (simulate.mjs), so the TTFT-vs-full-wait gain is about 85% by construction.",
+      "Semantic cache: the workload is built with repeats (each of the first five tasks is sent three times: twice identical, once without the trailing period), so most queries are designed to hit; a cache hit costs only a local embedding + lookup, with no network call.",
+      "Parallel comparison: two calls with mock delays are run sequentially vs. concurrently, so the gain is roughly the shorter call's delay by construction.",
+      "All latencies are scaled by latencyScale against invented per-model delay profiles; they say nothing about real providers."
+    ]
+  },
+  "scenarios": [
+    {
+      "name": "Comparison runs (Sequential vs Promise.all)",
+      "before": {
+        "samples": 8,
+        "p50Ms": 784,
+        "p95Ms": 930,
+        "meanMs": 822
+      },
+      "after": {
+        "samples": 8,
+        "p50Ms": 555,
+        "p95Ms": 632,
+        "meanMs": 530
+      }
+    },
+    {
+      "name": "Semantic cache (Uncached vs real SemanticCacheService, cosine >= 0.92)",
+      "before": {
+        "samples": 15,
+        "p50Ms": 218,
+        "p95Ms": 286,
+        "meanMs": 220
+      },
+      "after": {
+        "samples": 15,
+        "p50Ms": 1,
+        "p95Ms": 211,
+        "meanMs": 66
+      },
+      "extra": {
+        "queries": 15,
+        "cacheHits": 10,
+        "threshold": 0.92
+      }
+    },
+    {
+      "name": "Prefix assembly (Dynamic-first vs Stable-prefix)",
+      "before": {
+        "samples": 8,
+        "p50Ms": 267,
+        "p95Ms": 313,
+        "meanMs": 271
+      },
+      "after": {
+        "samples": 8,
+        "p50Ms": 162,
+        "p95Ms": 272,
+        "meanMs": 192
+      },
+      "extra": {
+        "prefixCachedTokensTotal": 882
+      }
+    },
+    {
+      "name": "Response delivery (Full JSON wait vs SSE TTFT)",
+      "before": {
+        "samples": 8,
+        "p50Ms": 470,
+        "p95Ms": 687,
+        "meanMs": 502
+      },
+      "after": {
+        "samples": 8,
+        "p50Ms": 107,
+        "p95Ms": 138,
+        "meanMs": 109
+      }
+    }
+  ]
+}

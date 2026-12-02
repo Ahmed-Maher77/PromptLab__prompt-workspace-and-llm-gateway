@@ -33,6 +33,8 @@ describe('UsageController', () => {
         requestRateLimit: 120,
       }),
       resetPeriodForDemo: jest.fn().mockResolvedValue({ success: true, message: 'Reset' }),
+      getCostAttribution: jest.fn().mockResolvedValue({ totals: { requests: 2, estimatedCostUsd: 0.01 } }),
+      getEgressAudit: jest.fn().mockResolvedValue([{ id: 'u-1', serviceName: 'worker' }]),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -108,6 +110,32 @@ describe('UsageController', () => {
     const res = await controller.resetPeriod('dev-user-001');
     expect(mockService.resetPeriodForDemo).toHaveBeenCalledWith('dev-user-001');
     expect(res.success).toBe(true);
+  });
+
+  it('delegates cost attribution and egress audit endpoints', async () => {
+    const attr = await controller.getCostAttribution(
+      { id: 'admin-1', email: 'a@b', displayName: 'A', role: 'admin' },
+      'acme',
+      'prompt_studio',
+    );
+    expect(attr.totals.requests).toBe(2);
+    expect(mockService.getCostAttribution).toHaveBeenCalledWith({
+      callerUserId: 'admin-1',
+      callerRole: 'admin',
+      tenantId: 'acme',
+      feature: 'prompt_studio',
+      from: undefined,
+      to: undefined,
+    });
+
+    const audit = await controller.getEgressAudit('worker', 'gpt-4o-mini', 'acme', '20');
+    expect(audit).toHaveLength(1);
+    expect(mockService.getEgressAudit).toHaveBeenCalledWith({
+      serviceName: 'worker',
+      model: 'gpt-4o-mini',
+      tenantId: 'acme',
+      limit: 20,
+    });
   });
 
 });
